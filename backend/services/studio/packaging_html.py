@@ -265,19 +265,19 @@ def _editorial_scrim(width: int, height: int) -> str:
 
 
 def _viral_scrim(width: int, height: int) -> str:
-    """Lower 880px black wash under the captions and headline card, matching the CSS ramp.
+    """Lower 760px black wash under the captions and headline card, matching the CSS ramp.
 
-    Stops: transparent at the top of the band, 50% at 40% of the band height, 85% at the bottom.
+    Stops: transparent at the top of the band, 35% at 45% of the band height, 62% at the bottom.
     """
-    scrim_h = min(880, height)
+    scrim_h = min(760, height)
     if scrim_h < 2 or width < 2:
         return ''
     top = max(0, height - scrim_h)
     # band-local Y: 0 at the top of the band, scrim_h at the bottom. The value is inlined
     # because geq has no user variables; commas belong to the expression, escaped for the graph.
     alpha = (
-        f"if(lt(Y\\,{scrim_h}*40/100)\\,255*Y/({scrim_h}*40/100)*50/100,"
-        f"255*(50/100+35/100*(Y-{scrim_h}*40/100)/({scrim_h}*60/100)))"
+        f"if(lt(Y\\,{scrim_h}*45/100)\\,255*Y/({scrim_h}*45/100)*35/100,"
+        f"255*(35/100+27/100*(Y-{scrim_h}*45/100)/({scrim_h}*55/100)))"
     )
     wash = f"color=c=0x000000:s={width}x{scrim_h}:r=1:d=1,format=yuva444p,geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='{alpha}'"
     return (

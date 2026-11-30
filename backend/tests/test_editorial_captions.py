@@ -486,17 +486,19 @@ def _bar_edges(template: str, total: float, times: list[float], folder: Path) ->
             '-f', 'lavfi', '-i', f'color=c=black:s=1080x1920:r=30:d={total}',
             '-f', 'lavfi', '-i', f'color=c=black@0:s=1080x1920:r=30:d={total},format=rgba',
             '-filter_complex', graph + f';[{label}]select=\'{picked}\'[picked]',
-            '-map', '[picked]', '-vsync', 'vfr', str(dest / 'f%02d.png'),
+            '-map', '[picked]', '-fps_mode', 'vfr', str(dest / 'f%02d.png'),
         ],
         check=True, capture_output=True,
     )
-    row_y = 1914 if template == 'street' else 1826
+    row_y = {'street': 1914, 'editorial': 1826, 'viral_editorial': 1917}[template]
     edges = []
     for index, _time in enumerate(times, start=1):
         image = Image.open(dest / f'f{index:02d}.png').convert('RGB')
         row = [image.getpixel((x, row_y)) for x in range(1080)]
         if template == 'street':
             lit = [x for x, pixel in enumerate(row) if pixel[1] > 180 and pixel[0] > 140 and pixel[2] < 120]
+        elif template == 'viral_editorial':
+            lit = [x for x, pixel in enumerate(row) if pixel[0] > 100 and pixel[1] < 60 and pixel[2] < 60]
         else:
             lit = [x for x, pixel in enumerate(row) if pixel[0] > 80 and pixel[1] > 80 and pixel[2] > 70]
         assert lit, (template, _time)
@@ -524,6 +526,15 @@ def test_progress_bar_width_tracks_three_timestamps(tmp_path):
         assert left >= 58
         assert abs((right + 1) - expected_right) <= 960 / total / 30 + 8
         assert right <= 1020
+
+    viral = _bar_edges('viral_editorial', total, times, tmp_path)
+    rights = []
+    for t, (left, right) in zip(times, viral):
+        expected = 1080 * t / total
+        assert left <= 2
+        assert abs((right + 1) - expected) <= 1080 / total / 30 + 8
+        rights.append(right)
+    assert rights[0] < rights[1] < rights[2]
 
 
 def _graph_chains(graph: str) -> list[str]:

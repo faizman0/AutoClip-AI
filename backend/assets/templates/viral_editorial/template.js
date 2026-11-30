@@ -117,7 +117,8 @@
   }
 
   function brandLabel() {
-    return String(data.brand_label || "Clips Central");
+    var label = String((data && data.brand_label) || "").trim();
+    return label || "Clips Central";
   }
 
   // The opening card: title lines + brand, shown for the first 4 seconds.
@@ -128,8 +129,8 @@
   function fitCard() {
     var block = document.getElementById("h-l");
     var nodes = block.children || [];
-    var limit = 984;
-    for (var n = 0; n < nodes.length; n++) fit(nodes[n], 60, 34, 2, limit, '900 60px "Noto Sans CJK SC"');
+    var limit = 800;
+    for (var n = 0; n < nodes.length; n++) fit(nodes[n], 54, 32, 2, limit, '900 54px "Noto Sans CJK SC"');
   }
 
   window.setData = function (fill) {
@@ -144,24 +145,28 @@
     var cap = document.getElementById("cap");
     var frame = document.getElementById("frame");
     var card = document.getElementById("card");
+    var scrim = document.getElementById("scrim");
     var zh = document.getElementById("zh");
     var en = document.getElementById("en");
     var digestCard = "card|";
     if (cardOn) {
       card.style.display = "";
       frame.style.display = "";
+      scrim.style.display = "none";
       cap.style.display = "none";
       digestCard = "card|" + t.toFixed(2);
     } else {
       card.style.display = "none";
       frame.style.display = "none";
+      scrim.style.display = "none";
       var moment = momentAt(t);
       if (moment) {
+        scrim.style.display = "";
         cap.style.display = "";
         zh.innerHTML = capHtml(moment, t);
         en.innerHTML = enHtml(moment, t);
         var activeIndex = activeWordIndex(moment, t);
-        if (activeIndex >= 0 && zh.children && zh.children[activeIndex]) fit(zh, 56, 40, 2, 960, '900 56px "Noto Sans CJK SC"');
+        if (activeIndex >= 0 && zh.children && zh.children[activeIndex]) fit(zh, 54, 40, 2, 900, '900 54px "Noto Sans CJK SC"');
       } else {
         cap.style.display = "none";
         zh.innerHTML = "";
@@ -175,11 +180,11 @@
   window.occupiedRects = function (t) {
     var rects = [];
     if (cardAt(t)) {
-      rects.push({slot: "hook", x: 40, y: 1440, w: 1000, h: 360});
+      rects.push({slot: "hook", x: 104, y: 1330, w: 872, h: 380});
       return rects;
     }
     var moment = momentAt(t);
-    if (moment) rects.push({slot: "subtitle", x: 60, y: 1360, w: 960, h: 160});
+    if (moment) rects.push({slot: "subtitle", x: 60, y: 1400, w: 960, h: 140});
     return rects;
   };
 })();

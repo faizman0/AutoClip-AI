@@ -24,22 +24,22 @@ html, body {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 880px;
-  background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.5) 40%, rgba(0,0,0,0.85) 100%);
+  height: 760px;
+  background: linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.35) 45%, rgba(0,0,0,0.62) 100%);
   display: none;
 }
 #cap {
   position: absolute;
   left: 60px;
   right: 60px;
-  top: 1360px;
+  top: 1400px;
   text-align: center;
 }
 #zh {
   font-family: "Noto Sans CJK SC", sans-serif;
   font-weight: 900;
   font-variation-settings: "wght" 900;
-  font-size: 56px;
+  font-size: 54px;
   line-height: 1.25;
   letter-spacing: 1px;
   color: #fff;
@@ -77,23 +77,26 @@ html, body {
 }
 #frame {
   position: absolute;
-  left: 40px;
-  top: 1440px;
-  width: 320px;
-  height: 200px;
+  left: 104px;
+  top: 1330px;
+  width: 260px;
+  height: 450px;
   pointer-events: none;
 }
 #frame .ln { position: absolute; background: #fff; }
-#frame .ln-h { left: 0; top: 0; width: 320px; height: 5px; }
-#frame .ln-v { left: 0; top: 0; width: 5px; height: 200px; }
+/* Horizontal line above the card, extending past the card's upper-left area. */
+#frame .ln-h { left: -80px; top: 0; width: 360px; height: 6px; }
+/* Vertical line on the card's left side, extending well below the card. */
+#frame .ln-v { left: 0; top: 0; width: 6px; height: 450px; }
 #card {
   position: absolute;
-  left: 40px;
-  right: 40px;
-  top: 1470px;
+  left: 104px;
+  right: 104px;
+  top: 1370px;
   background: #fff;
-  border-radius: 2px;
-  padding: 40px 44px 26px;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 44px 48px 30px;
   text-align: center;
 }
 #h-l .ln {
@@ -101,12 +104,11 @@ html, body {
   font-family: "Noto Sans CJK SC", sans-serif;
   font-weight: 900;
   font-variation-settings: "wght" 900;
-  font-size: 60px;
-  line-height: 1.2;
+  font-size: 54px;
+  line-height: 1.24;
   letter-spacing: .5px;
   text-transform: uppercase;
   color: #111111;
-  white-space: nowrap;
 }
 #h-l .ln.acc { color: #D71920; }
 #brand {

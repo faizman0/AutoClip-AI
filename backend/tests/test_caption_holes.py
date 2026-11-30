@@ -16,7 +16,8 @@ SCENES = [Scene(id='a', start=85.0, end=88.0), Scene(id='b', start=88.6, end=98.
 def _spoken(template, text=TEXT):
     packaging = Packaging(
         version=2, template=template, audience_language='zh', title_lines=['话题'], deck='Dad',
-        cues=[{'start': 85.02, 'end': 97.13, 'text': text, 'original': ' '.join(row[2] for row in ROWS)}],
+        # This test covers translated caption segmentation. ASR-priority behavior has separate coverage.
+        cues=[{'start': 85.02, 'end': 97.13, 'text': text}],
     )
     fill = build_fill(packaging, 13, template=template, scenes=SCENES, transcript=ROWS)
     lines = cue_lines(85.02, 97.13, _transcript_rows(ROWS), SCENES)

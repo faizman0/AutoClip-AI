@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from backend.core import llm_usage
 from backend.services.studio import attempts, audio, intelligence, store
-from backend.services.studio.features import flag_enabled, resolve_features
+from backend.services.studio.features import resolve_features
 from backend.services.studio.models import Draft, Preferences, Scene
 from backend.services.studio.project_completion import sync_project_completion
 from backend.services.studio.intelligence import analyze, make_drafts, VisionRequestError
@@ -1658,8 +1658,10 @@ def _dispatch_pending_variants(project_id):
             store.change(project_id, lambda data: store.settle_attempt(data, kind='reject', variant_id=expected[0], expected=expected, error='来源草稿不存在', error_code='missing_resource'))
             continue
         try:
+            draft = Draft.model_validate(raw)
+            draft.branding = variant.get('branding') or draft.branding
             job = export(
-                project_id, Draft.model_validate(raw),
+                project_id, draft,
                 brand_outro=bool(variant['branding'].get('outro_enabled', True)),
                 _variant_identity=expected, **template_export_kwargs(variant),
             )
@@ -1842,7 +1844,13 @@ def _score(clip):
 
 def _render_limit(features):
     """Automatic cap for one import. The default stays at AUTO_RENDER_LIMIT."""
-    return 3 if flag_enabled(features, 'render_top_first') else AUTO_RENDER_LIMIT
+    value = (features or {}).get('render_top_first', 'limit10')
+    if value == 'top3':
+        return 3
+    if isinstance(value, str) and value.startswith('limit'):
+        limit = value[5:]
+        return max(1, min(int(limit), AUTO_RENDER_LIMIT)) if limit.isdigit() else 10
+    return 10
 
 
 def _queue_best_first(variants):

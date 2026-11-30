@@ -196,6 +196,7 @@ class Draft(BaseModel):
     # (top, bottom) of burned captions as fractions of the frame height, blurred out before layout:
     # an English version of a source with Chinese captions in the picture.
     caption_mask: tuple[float, float] | None = None
+    branding: 'BrandingOptions' = Field(default_factory=lambda: BrandingOptions())
 
     @model_validator(mode='after')
     def title_version(self):

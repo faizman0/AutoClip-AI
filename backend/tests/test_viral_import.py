@@ -31,3 +31,5 @@ def test_import_persists_viral_template_and_brand_label(client, source, monkeypa
         'outro_version': 'v1', 
         'brand_label': 'Test Brand'
     }
+    # Screening fails in this stubbed environment, so no drafts exist; the label lives on the generation.
+    assert not state['drafts']
