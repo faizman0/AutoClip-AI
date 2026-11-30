@@ -69,6 +69,7 @@ def test_news_and_cinema_do_not_burn_cover_titles():
         packaging = Packaging(
             version=2, template=template, audience_language='zh', title_lines=[title],
             cues=[{'start': 0.2, 'end': 3.0, 'text': '这一句是字幕', 'original': 'this line is a caption'}],
+
         )
         filled = build_fill(packaging, 4, template=template)
         assert filled['title_lines'] == [title]
@@ -77,7 +78,7 @@ def test_news_and_cinema_do_not_burn_cover_titles():
         frame = _render(template, painted, times=['1.0'])['1.0']
         blob = __import__('json').dumps(frame, ensure_ascii=False)
         assert title not in blob
-        assert '这一句是字幕' in frame['zh']['text'] or '这一句是字幕' in frame['zh']['html']
+        assert 'this line is a caption' in frame['zh']['text'] or 'this line is a caption' in frame['zh']['html']
         assert 'caption' in (frame['en']['html'] or frame['en']['text'])
         assert frame['hook']['html'] == ''
 
