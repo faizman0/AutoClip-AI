@@ -160,3 +160,4 @@ control/
 
 # Python 打包产物
 *.egg-info/
+quality/backend.json

@@ -170,10 +170,8 @@ def _chunks(words, max_words=3, max_chars=18):
 def _nameplate(scene: _Scene, at: float, name: str, role: str, y: int) -> None:
     end = at + NAMEPLATE_SEC
     slide = lambda row, delay: f'{{\\an7\\move(-640,{row},72,{row},{delay},{delay + 300})\\fad(0,260)}}'
-    scene.add(5, at, end, 'PlateBar', f'{{\\an7\\move(-640,{y - 14},56,{y - 14},0,300)\\fad(0,260)\\p1}}m 0 0 l 8 0 8 {118 if role else 70} 0 {118 if role else 70}{{\\p0}}', carry=False)
+    scene.add(5, at, end, 'PlateBar', f'{{\\an7\\move(-640,{y - 14},56,{y - 14},0,300)\\fad(0,260)\\p1}}m 0 0 l 8 0 8 70 0 70{{\\p0}}', carry=False)
     scene.add(5, at, end, 'PlateName', slide(y, 0) + _esc(name), carry=False)
-    if role:
-        scene.add(5, at, end, 'PlateRole', slide(y + 66, 80) + _esc(role), carry=False)
 
 
 def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing: dict | None = None, *, titles_only: bool = False) -> str:
@@ -210,8 +208,9 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
         start, end = cue.start, cue.end
         if end <= source_scene.start or start >= source_scene.end:
             continue
-        spoken = display_text(cue.text)
-        original_line = display_text(cue.original)
+        # Option 1: prioritize original ASR text over LLM re-segmented 'text'
+        spoken = display_text(cue.original or cue.text)
+        original_line = display_text(cue.original) if cue.original and cue.original != cue.text else ''
         if interview and packaging.audience_language == 'zh' and not packaging.speaker_prefix:
             spoken = strip_speaker_prefix(spoken, cue.speaker)
         if not spoken and not original_line:

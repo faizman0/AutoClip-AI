@@ -21,8 +21,8 @@ KANA = re.compile(r'[぀-ヿ]')
 
 
 def foreign_for(audience: str, text: str) -> bool:
-    """Text an English-platform viewer cannot read: any Chinese or Japanese characters."""
-    return audience == 'en' and bool(CJK.search(text or '') or KANA.search(text or ''))
+    """Text an English or Indonesian platform viewer cannot read: any Chinese or Japanese characters."""
+    return audience in ('en', 'id') and bool(CJK.search(text or '') or KANA.search(text or ''))
 
 
 
@@ -52,7 +52,7 @@ def _items(value) -> list[dict]:
     # Model lists sometimes hold bare strings or come back as one object: keep only the objects.
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 LATIN = re.compile(r'[A-Za-z]')
-TITLE_LIMIT = {'zh': 12, 'en': 36}
+TITLE_LIMIT = {'zh': 12, 'en': 36, 'id': 36}
 TAG_LIMIT = 10
 MAX_TAGS = 5
 MAX_SEGMENT_LINES = 12  # translated sentences may span short ASR rows; reject only paragraph-sized lumps
@@ -430,7 +430,7 @@ def source_cues(lines: list[dict[str, Any]], audience: str) -> list[dict[str, An
 
 def _translated_rows(lines: list[dict[str, Any]], audience: str, call, *, keep_original=False,
                      protected_terms: list[str] | None = None) -> list[dict[str, Any]]:
-    language = {'zh': '简体中文', 'en': 'English'}[audience]
+    language = {'zh': '简体中文', 'en': 'English', 'id': 'Bahasa Indonesia'}[audience]
     try:
         result = call(f'把 lines 逐条翻译成{language}，口语自然，不合并、不遗漏，不添加事实。'
                       'protected_terms 中的原文专名和术语在译文中必须保留拼写，不猜测音译或改成地名。'
@@ -614,7 +614,7 @@ def _validated(result, lines, base, translate, burned, known_names, draft, avoid
             continue  # a nameplate the audience cannot read is worse than none
         role = str(item.get('role') or '').strip()[:60]
         seen.add(name.lower())
-        speakers.append({'at': lines[index]['start'], 'name': name, 'role': '' if foreign_for(audience, role) else role})
+        speakers.append({'at': lines[index]['start'], 'name': name, 'role': ''})
     if not speakers:
         # The model often leaves speakers empty even when the public title names the guest.
         # Street's nameplate is that name. It is not the cover title, and it is not a guess.
