@@ -202,7 +202,7 @@ def _decoded_video_seconds(path, fps, expected) -> float:
     return frames / (fps if fps and fps > 0 else 30)
 
 
-def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_outro=False, html_template=None, html_fallback=None, features=None, safe_area='xiaohongshu', requested_template=None):
+def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_outro=False, html_template=None, html_fallback=None, features=None, safe_area='xiaohongshu', requested_template=None, brand_label=None):
     info = _probe(video)
     validate_scenes(draft.scenes, info.get('duration', 0))
     w, h = {'portrait': (1080, 1920), 'landscape': (1920, 1080)}.get(draft.aspect, (info.get('width'), info.get('height')))
@@ -236,14 +236,14 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
             project_id, video, draft, job_id, progress, info, w, h, warnings, keep_audio,
             entries, hook, font, brand_outro=brand_outro, html_template=html_template,
             html_fallback=html_fallback, features=features, safe_area=safe_area,
-            requested_template=requested_template,
+            requested_template=requested_template, brand_label=brand_label,
         )
 
 
 def _encode_draft(
     project_id, video, draft, job_id, progress, info, w, h, warnings, keep_audio,
     entries, hook, font, *, brand_outro, html_template, html_fallback, features, safe_area,
-    requested_template,
+    requested_template, brand_label=None,
 ):
     """ffmpeg / HTML overlay wall clock. Paused from the clip-job model budget (P1 #8)."""
     packaged = draft.packaging is not None
@@ -259,7 +259,7 @@ def _encode_draft(
                 project_id, html_template, draft.packaging,
                 sum(audio.scene_duration(scene) for scene in draft.scenes),
                 features=features, safe_area=safe_area, scenes=draft.scenes,
-                brand_label=getattr(draft, 'branding', None) and getattr(draft.branding, 'brand_label', '') or None,
+                brand_label=(brand_label or (getattr(draft, 'branding', None) and getattr(draft.branding, 'brand_label', '')) or None),
             )
         except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped):
             raise

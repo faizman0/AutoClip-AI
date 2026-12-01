@@ -2,8 +2,8 @@
 
 Douyin and Xiaohongshu classic templates frame a 1080x810 interview window. Editorial and street
 cover the full 1080x1920 frame, then composite a transparent overlay. Reusing the 4:3 crop_x for
-that narrower window slices an off-center speaker. The classic retry after an overlay failure
-renders the same draft, so it needs the same 9:16 crop. Rank fallback stays on the interview window.
+that narrower window slices an off-center speaker. Every automatic variant in a template-selected
+project uses that 9:16 crop; a real overlay failure still reuses the same draft.
 """
 import subprocess
 
@@ -82,7 +82,7 @@ def _red_pixels(still, crop_x, size):
 
 
 def _clips():
-    # Four scored clips: the top three are HTML candidates, the last is rank fallback.
+    # Every scored clip uses the project-selected HTML template.
     scores = (9, 8, 7, 1)
     clips = []
     for index, score in enumerate(scores):
@@ -150,9 +150,8 @@ def test_html_9x16_crop_contains_an_off_center_face(tmp_path, monkeypatch, templ
     portrait_fraction = window_fraction(*SOURCE, *PORTRAIT)
     interview_fraction = window_fraction(*SOURCE, *jobs.INTERVIEW_WINDOW)
 
-    html_starts = (0.0, 10.0, 20.0)
-    rank_start = 30.0
-    for start in (*html_starts, rank_start):
+    html_starts = (0.0, 10.0, 20.0, 30.0)
+    for start in html_starts:
         for strategy_id in PODCAST_PLATFORMS:
             html_draft, html_variant = html[(strategy_id, start)]
             classic_draft, classic_variant = classic[(strategy_id, start)]
@@ -171,18 +170,11 @@ def test_html_9x16_crop_contains_an_off_center_face(tmp_path, monkeypatch, templ
         assert not _covers(classic_crop, portrait_fraction, MARKER)
         assert _red_pixels(still, classic_crop, PORTRAIT) == 0
 
-        rank_draft, rank_variant = html[(strategy_id, rank_start)]
-        assert rank_variant['html_fallback'] == 'rank'
-        assert rank_variant['requested_template'] == template
-        assert 'html_template' not in rank_variant
-        assert rank_draft['layout'] == 'window'
-        assert rank_draft['scenes'][0]['crop_x'] == classic[(strategy_id, rank_start)][0]['scenes'][0]['crop_x']
-        assert rank_draft['scenes'][0]['crop_track'] == classic[(strategy_id, rank_start)][0]['scenes'][0]['crop_track']
-
     for start in html_starts:
         for strategy_id in HTML_PLATFORMS:
             draft, variant = html[(strategy_id, start)]
             assert variant['html_template'] == template
+            assert 'html_fallback' not in variant
             assert variant['framing'] == 'speaker'
             assert draft['layout'] == 'crop'
             crop_x = draft['scenes'][0]['crop_x']

@@ -62,7 +62,7 @@ def _project_has_subtitle(project_id):
     except Exception:  # noqa: BLE001
         return False
 
-def export(project_id, draft, *, brand_outro=False, _variant_identity=None, html_template=None, html_fallback=None, safe_area='xiaohongshu', requested_template=None):
+def export(project_id, draft, *, brand_outro=False, _variant_identity=None, html_template=None, html_fallback=None, safe_area='xiaohongshu', requested_template=None, brand_label=''):
     from backend.services.output_branding import load_settings
     brand_outro = bool(brand_outro and load_settings().enabled)
     from backend.services.studio.template_choice import recorded_style
@@ -96,6 +96,7 @@ def export(project_id, draft, *, brand_outro=False, _variant_identity=None, html
                 if job.get('html_template'):
                     render_kwargs['html_template'] = job['html_template']
                     render_kwargs['safe_area'] = job.get('html_safe_area') or 'xiaohongshu'
+                    render_kwargs['brand_label'] = brand_label or ((job.get('snapshot') or {}).get('branding') or {}).get('brand_label', '')
                 elif job.get('html_fallback'):
                     render_kwargs['html_fallback'] = job['html_fallback']
                     if job.get('requested_template'):
@@ -185,7 +186,7 @@ def _tracked(stage):
 
 
 @_tracked('render')
-def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None, html_fallback=None, safe_area='xiaohongshu', requested_template=None):
+def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None, html_fallback=None, safe_area='xiaohongshu', requested_template=None, brand_label=None):
     from backend.core import project_cancellation
     from backend.core.job_budget import suspend_clip_job_budget
     started = monotonic()
@@ -233,7 +234,7 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
         with llm_usage.timed('render'):
             render_kwargs = {'brand_outro': brand_outro}
             if html_template:
-                render_kwargs.update(html_template=html_template, features=features, safe_area=safe_area)
+                render_kwargs.update(html_template=html_template, features=features, safe_area=safe_area, brand_label=brand_label)
             elif html_fallback:
                 render_kwargs.update(html_fallback=html_fallback, features=features)
                 if requested_template in HTML_TEMPLATE_IDS:
@@ -1630,11 +1631,13 @@ def template_export_kwargs(variant) -> dict:
         return {
             'html_template': variant['html_template'],
             'safe_area': strategy if strategy in SAFE_AREAS else 'xiaohongshu',
+            'brand_label': variant.get('branding', {}).get('brand_label', ''),
         }
     if variant.get('html_fallback'):
         kwargs = {'html_fallback': variant['html_fallback']}
         if variant.get('requested_template') in HTML_TEMPLATE_IDS:
             kwargs['requested_template'] = variant['requested_template']
+        kwargs['brand_label'] = variant.get('branding', {}).get('brand_label', '')
         return kwargs
     return {}
 

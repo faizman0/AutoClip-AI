@@ -151,43 +151,6 @@ def overlay_cache_limit() -> int:
     return value
 
 
-def _viral_timecode(offset: float) -> str:
-    """A source timecode readout, MM:SS:FF, that walks with the clip clock.
-
-    The value changes every frame, so it is painted by ffmpeg and never enters the
-    captured overlay. ``t`` restarts at 0 for each scene; ``offset`` places the scene.
-    A quiet readout, low opacity, bottom-right, the style's reference line.
-    """
-    try:
-        from backend.services.publish_export import resolve_cjk_font, _escape_filter_path
-        font = resolve_cjk_font()
-    except Exception:
-        font = None
-    if not font:
-        return ''
-    off = f'{max(0.0, float(offset)):.3f}'
-    clock = f'(t+{off})'
-    # Each field is a drawtext eval expression; a literal ':' between them is escaped
-    # for the filtergraph. ``mod(...)\,60`` keeps the commas out of the filter list.
-    mm = f'%{{e\\:mod(floor({clock}/60)\\,60)}}'
-    ss = f'%{{e\\:mod(floor({clock})\\,60)}}'
-    ff = f'%{{e\\:mod(floor({clock}*30)\\,30)}}'
-    text = f"{mm}\\:{ss}\\:{ff}"
-    return (
-        f"[paced]drawtext=fontfile='{_escape_filter_path(font)}':fontsize=30:fontcolor=white@0.45:"
-        f"x=w-tw-40:y=h-th-40:text='{text}'[vtime]"
-    )
-
-
-def _timecode_suffix(template: str) -> str:
-    """The final label when the composite adds a per-frame suffix.
-
-    The viral timecode appends a drawtext that re-evaluates the source clock on
-    every output frame; that is the graph's terminal pad. Other templates end
-    at the progress bar.
-    """
-    return 'vtime' if template == 'viral_editorial' else 'paced'
-
 def _progress_bar(template: str, offset: float, total: float, width: int, height: int) -> str:
     """A bar whose width follows the clip clock. It is not part of the captured overlay.
 
@@ -311,15 +274,7 @@ def composite_tail(base_label: str, overlay_index: int, width: int, height: int,
     bar = _progress_bar(template, offset, total, width, height)
     if not bar:
         return graph, 'html'
-    tail = bar
-    label = _timecode_suffix(template)
-    # A quiet source timecode in the bottom-right corner, the style's reference readout.
-    # It runs after the bar, so it becomes the final output pad.
-    if template == 'viral_editorial':
-        tc = _viral_timecode(offset)
-        if tc:
-            tail += ';' + tc
-    return graph + ';' + tail, label
+    return graph + ';' + bar, 'paced'
 
 
 def overlay_frame_count(duration: float, fps: int = 30) -> int:

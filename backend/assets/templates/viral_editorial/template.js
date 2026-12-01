@@ -129,8 +129,8 @@
   function fitCard() {
     var block = document.getElementById("h-l");
     var nodes = block.children || [];
-    var limit = 800;
-    for (var n = 0; n < nodes.length; n++) fit(nodes[n], 54, 32, 2, limit, '900 54px "Noto Sans CJK SC"');
+    var limit = 720;
+    for (var n = 0; n < nodes.length; n++) fit(nodes[n], 42, 28, 2, limit, '900 42px "Noto Sans CJK SC"');
   }
 
   window.setData = function (fill) {
@@ -143,7 +143,6 @@
   window.renderFrame = function (t) {
     var cardOn = cardAt(t);
     var cap = document.getElementById("cap");
-    var frame = document.getElementById("frame");
     var card = document.getElementById("card");
     var scrim = document.getElementById("scrim");
     var zh = document.getElementById("zh");
@@ -151,13 +150,11 @@
     var digestCard = "card|";
     if (cardOn) {
       card.style.display = "";
-      frame.style.display = "";
       scrim.style.display = "none";
       cap.style.display = "none";
       digestCard = "card|" + t.toFixed(2);
     } else {
       card.style.display = "none";
-      frame.style.display = "none";
       scrim.style.display = "none";
       var moment = momentAt(t);
       if (moment) {
@@ -180,7 +177,7 @@
   window.occupiedRects = function (t) {
     var rects = [];
     if (cardAt(t)) {
-      rects.push({slot: "hook", x: 104, y: 1330, w: 872, h: 380});
+      rects.push({slot: "hook", x: 104, y: 1370, w: 872, h: 380});
       return rects;
     }
     var moment = momentAt(t);

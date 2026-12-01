@@ -75,28 +75,15 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#frame {
-  position: absolute;
-  left: 104px;
-  top: 1330px;
-  width: 260px;
-  height: 450px;
-  pointer-events: none;
-}
-#frame .ln { position: absolute; background: #fff; }
-/* Horizontal line above the card, extending past the card's upper-left area. */
-#frame .ln-h { left: -80px; top: 0; width: 360px; height: 6px; }
-/* Vertical line on the card's left side, extending well below the card. */
-#frame .ln-v { left: 0; top: 0; width: 6px; height: 450px; }
 #card {
   position: absolute;
-  left: 104px;
-  right: 104px;
-  top: 1370px;
+  left: 144px;
+  right: 144px;
+  top: 1388px;
   background: #fff;
   border-radius: 0;
   box-shadow: none;
-  padding: 44px 48px 30px;
+  padding: 30px 36px 24px;
   text-align: center;
 }
 #h-l .ln {
@@ -104,18 +91,18 @@ html, body {
   font-family: "Noto Sans CJK SC", sans-serif;
   font-weight: 900;
   font-variation-settings: "wght" 900;
-  font-size: 54px;
-  line-height: 1.24;
+  font-size: 42px;
+  line-height: 1.2;
   letter-spacing: .5px;
   text-transform: uppercase;
   color: #111111;
 }
 #h-l .ln.acc { color: #D71920; }
 #brand {
-  margin-top: 18px;
+  margin-top: 12px;
   font-family: "Inter Tight", sans-serif;
   font-weight: 700;
-  font-size: 24px;
+  font-size: 20px;
   line-height: 1;
   letter-spacing: 1px;
   text-transform: uppercase;
