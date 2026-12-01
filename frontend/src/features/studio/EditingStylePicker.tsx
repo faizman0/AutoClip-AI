@@ -25,6 +25,7 @@ const COPY: Record<BuiltinTemplateChoice, { name: string; desc: string }> = {
   street: { name: 'editing_style.street.name', desc: 'editing_style.street.desc' },
   news: { name: 'editing_style.news.name', desc: 'editing_style.news.desc' },
   cinema: { name: 'editing_style.cinema.name', desc: 'editing_style.cinema.desc' },
+  viral_editorial: { name: 'editing_style.viral_editorial.name', desc: 'editing_style.viral_editorial.desc' },
   classic: { name: 'editing_style.classic.name', desc: 'editing_style.classic.desc' },
 }
 

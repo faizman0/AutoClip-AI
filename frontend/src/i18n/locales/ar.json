@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "ترجمات في الثلث السفلي للمقابلات والإحاطات.",
   "editing_style.cinema.name": "سينمائي",
   "editing_style.cinema.desc": "تأطير سينمائي بأشرطة مع ترجمة أسفل الصورة.",
+  "editing_style.viral_editorial.name": "تحريري فيروسي",
+  "editing_style.viral_editorial.desc": "بطاقات عناوين وتعليقات مميزة للكلمة لقطع المقابلات.", 
   "editing_style.badge": "✦ موصى به",
   "editing_style.preview_mark": "▶ 2.5 ث",
   "editing_style.preview_button": "معاينة",

@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "下三分之一字幕，適合訪談與發佈。",
   "editing_style.cinema.name": "電影",
   "editing_style.cinema.desc": "寬銀幕畫幅，字幕置於畫面下方。",
+  "editing_style.viral_editorial.name": "爆款剪輯",
+  "editing_style.viral_editorial.desc": "白底標題卡與逐詞高亮字幕，適合訪談觀點切片。", 
   "editing_style.badge": "✦ 推薦",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "預覽",

@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "इंटरव्यू और ब्रीफ़िंग के लिए लोअर-थर्ड कैप्शन।",
   "editing_style.cinema.name": "सिनेमा",
   "editing_style.cinema.desc": "लेटरबॉक्स फ़्रेमिंग, तस्वीर के नीचे कैप्शन के साथ।",
+  "editing_style.viral_editorial.name": "वायरल एडिटोरियल",
+  "editing_style.viral_editorial.desc": "अनुच्छेदों के क्लिप्स हेडलाइन कार्ड और शब्द-हाइलाइट कैप्शन।", 
   "editing_style.badge": "✦ अनुशंसित",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "प्रीव्यू",

@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Bauchbinden für Interviews und Briefings.",
   "editing_style.cinema.name": "Kino",
   "editing_style.cinema.desc": "Letterbox-Format mit Untertiteln unter dem Bild.",
+  "editing_style.viral_editorial.name": "Viral-Editorial",
+  "editing_style.viral_editorial.desc": "Titelkarten mit hervorgehobenen Wörtern für Interview-Clips.",
   "editing_style.badge": "✦ Empfohlen",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Vorschau",

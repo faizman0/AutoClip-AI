@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Sous-titres en tiers inférieur, pour les interviews.",
   "editing_style.cinema.name": "Cinéma",
   "editing_style.cinema.desc": "Bandes cinéma, sous-titres sous l’image.",
+  "editing_style.viral_editorial.name": "Viral Editorial",
+  "editing_style.viral_editorial.desc": "Cartes de titre et sous-titres mis en évidence par mot pour les clips d’entretien.", 
   "editing_style.badge": "✦ Recommandé",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Aperçu",

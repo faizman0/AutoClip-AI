@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Phụ đề góc dưới cho phỏng vấn và bản tin.",
   "editing_style.cinema.name": "Điện ảnh",
   "editing_style.cinema.desc": "Khung hình điện ảnh, phụ đề nằm dưới hình ảnh.",
+  "editing_style.viral_editorial.name": "Viral Editorial",
+  "editing_style.viral_editorial.desc": "Thẻ tiêu đề và phụ đề làm nổi bật từ cho clip phỏng vấn.", 
   "editing_style.badge": "✦ Đề xuất",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Xem trước",

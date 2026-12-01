@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Röportaj ve sunumlar için alt bant altyazıları.",
   "editing_style.cinema.name": "Sinema",
   "editing_style.cinema.desc": "Sinemaskop kadraj, altyazılar görüntünün altında.",
+  "editing_style.viral_editorial.name": "Virgül Editoryal",
+  "editing_style.viral_editorial.desc": "Röportaj klipleri için başlık kartları ve kelime vurgulu altyazılar.",
   "editing_style.badge": "✦ Önerilen",
   "editing_style.preview_mark": "▶ 2.5 sn",
   "editing_style.preview_button": "Önizleme",

@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Legendas no terço inferior, para entrevistas.",
   "editing_style.cinema.name": "Cinema",
   "editing_style.cinema.desc": "Barras de cinema, legendas sob a imagem.",
+  "editing_style.viral_editorial.name": "Viral Editorial",
+  "editing_style.viral_editorial.desc": "Cartões de título e legendas destacadas por palavra para clipes de entrevista.", 
   "editing_style.badge": "✦ Recomendado",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Prévia",

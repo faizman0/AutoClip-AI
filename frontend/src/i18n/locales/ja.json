@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "下部テロップ。対談や発表に。",
   "editing_style.cinema.name": "シネマ",
   "editing_style.cinema.desc": "レターボックス。字幕は画面の下。",
+  "editing_style.viral_editorial.name": "バイラルエディトリアル",
+  "editing_style.viral_editorial.desc": "インタビュー用、タイトルカードと単語ハイライト付き字幕。", 
   "editing_style.badge": "✦ おすすめ",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "プレビュー",

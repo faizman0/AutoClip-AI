@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "下三分之一字幕，适合访谈和发布。",
   "editing_style.cinema.name": "电影",
   "editing_style.cinema.desc": "宽银幕画幅，字幕留在画面下方。",
+  "editing_style.viral_editorial.name": "爆款剪辑",
+  "editing_style.viral_editorial.desc": "白底标题卡与逐词高亮字幕，适合访谈观点切片。",
   "editing_style.badge": "✦ 推荐",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "预览",

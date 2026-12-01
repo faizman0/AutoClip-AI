@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Sottotitoli nel terzo inferiore per interviste e briefing.",
   "editing_style.cinema.name": "Cinema",
   "editing_style.cinema.desc": "Inquadratura letterbox, con sottotitoli sotto l'immagine.",
+  "editing_style.viral_editorial.name": "Viral Editoriale",
+  "editing_style.viral_editorial.desc": "Carte di titolo e sottotitoli evidenziati per parola per clip di intervista.", 
   "editing_style.badge": "✦ Consigliato",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Anteprima",

@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Субтитры в нижней трети, для интервью.",
   "editing_style.cinema.name": "Кино",
   "editing_style.cinema.desc": "Каше, субтитры под кадром.",
+  "editing_style.viral_editorial.name": "Вирусный редакторский",
+  "editing_style.viral_editorial.desc": "Карточки заголовков и выделенные по словам субтитры для клипов интервью.",
   "editing_style.badge": "✦ Рекомендуем",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Просмотр",

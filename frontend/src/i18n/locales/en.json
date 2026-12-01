@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Lower-third captions for interviews and briefings.",
   "editing_style.cinema.name": "Cinema",
   "editing_style.cinema.desc": "Letterbox framing, with captions under the picture.",
+  "editing_style.viral_editorial.name": "Viral Editorial",
+  "editing_style.viral_editorial.desc": "Headline cards and word-highlighted captions for interview clips.",
   "editing_style.badge": "✦ Recommended",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Preview",

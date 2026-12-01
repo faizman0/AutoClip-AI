@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "하단 자막, 인터뷰와 발표에 맞습니다.",
   "editing_style.cinema.name": "시네마",
   "editing_style.cinema.desc": "레터박스, 자막은 화면 아래에 둡니다.",
+  "editing_style.viral_editorial.name": "바이럴 에디토리얼",
+  "editing_style.viral_editorial.desc": "인터뷰 클립용 제목 카드와 단어 단위 하이라이트 자막.", 
   "editing_style.badge": "✦ 추천",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "미리보기",

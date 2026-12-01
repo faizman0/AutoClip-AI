@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Napisy w dolnej trzeciej dla wywiadów i podsumowań.",
   "editing_style.cinema.name": "Kinowy",
   "editing_style.cinema.desc": "Kadrowanie letterbox z napisami pod obrazem.",
+  "editing_style.viral_editorial.name": "Wiralowy edytorial",
+  "editing_style.viral_editorial.desc": "Karty tytułu i podświetlone słowa dla klipów wywiadów.", 
   "editing_style.badge": "✦ Zalecany",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Podgląd",

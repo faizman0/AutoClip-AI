@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "แถบคำบรรยายด้านล่างสำหรับบทสัมภาษณ์และการสรุปข่าว",
   "editing_style.cinema.name": "Cinema",
   "editing_style.cinema.desc": "กรอบแบบภาพยนตร์ พร้อมคำบรรยายใต้ภาพ",
+  "editing_style.viral_editorial.name": "ไวรัลเอดิเทอเรียล",
+  "editing_style.viral_editorial.desc": "การ์ดหัวข้อและคำบรรยายเน้นคำสำหรับคลิปสัมภาษณ์",
   "editing_style.badge": "✦ แนะนำ",
   "editing_style.preview_mark": "▶ 2.5 วินาที",
   "editing_style.preview_button": "ดูตัวอย่าง",

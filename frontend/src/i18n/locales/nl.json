@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Onderbalkondertitels voor interviews en briefings.",
   "editing_style.cinema.name": "Bioscoop",
   "editing_style.cinema.desc": "Letterbox-kadrering, met ondertitels onder het beeld.",
+  "editing_style.viral_editorial.name": "Virale redactiestijl",
+  "editing_style.viral_editorial.desc": "Kopkaartjes en woord-gehighlightte ondertitels voor interviewclips.", 
   "editing_style.badge": "✦ Aanbevolen",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Voorbeeld",

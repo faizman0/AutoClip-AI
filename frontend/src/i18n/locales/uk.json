@@ -1719,6 +1719,8 @@
   "editing_style.news.desc": "Нижні титри для інтерв'ю та брифінгів.",
   "editing_style.cinema.name": "Кіно",
   "editing_style.cinema.desc": "Кадрування letterbox із субтитрами під зображенням.",
+  "editing_style.viral_editorial.name": "Вірусний редакційний",
+  "editing_style.viral_editorial.desc": "Картки заголовків та підсвічені слова для кліпів інтерв’ю.", 
   "editing_style.badge": "✦ Рекомендовано",
   "editing_style.preview_mark": "▶ 2.5s",
   "editing_style.preview_button": "Перегляд",
