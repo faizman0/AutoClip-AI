@@ -1507,10 +1507,13 @@ def build_fill(packaging, duration: float, fps: int = 30, safe_area: str = 'xiao
     roster = [_speaker_with_at(item) for item in (_get(packaging, 'speakers', []) or [])]
     rows = _transcript_rows(transcript)
     for cue in cues:
-        text = display_text(str(_get(cue, 'text', '')).strip())
+        # Prioritize original ASR text over LLM rewritten text: the source transcript is
+        # the ground truth for timing; the rewritten text is the display copy.
+        original = str(_get(cue, 'original', '') or '').strip()
+        text = display_text(original or _get(cue, 'text', '') or '').strip()
         if not text:
             continue
-        raw_original = display_text(str(_get(cue, 'original', '') or ''))
+        raw_original = display_text(original) if original and original != _get(cue, 'text', '') else ''
         # English wraps in HTML template stylesheets. It is not clipped to a nowrap line.
         original = ' '.join(raw_original.split()) if is_html else _source_line(raw_original, source_limit)
         speaker = _agree_speaker(
@@ -1661,6 +1664,7 @@ def build_fill(packaging, duration: float, fps: int = 30, safe_area: str = 'xiao
                 pack=pack,
             )
             creator_pack_payload = plan.to_overlay_dict()
+    brand_label = str(_get(packaging, 'brand_label', '') or '').strip()
     return {
         'fps': fps,
         'T': duration,
@@ -1688,6 +1692,7 @@ def build_fill(packaging, duration: float, fps: int = 30, safe_area: str = 'xiao
         'source_language': source_language,
         # True when the captions were translated from another language (drives disclosure lines).
         'translated': translated,
+        'brand_label': brand_label,
         **({'creator_pack': creator_pack_payload} if creator_pack_payload is not None else {}),
     }
 
