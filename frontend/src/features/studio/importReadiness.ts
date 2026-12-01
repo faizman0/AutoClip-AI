@@ -9,15 +9,56 @@ export interface ReadinessCheck {
   model?: string
   /** Transcription only: the backend says this setup may run without ASR (visual route); its import gate decides per file. */
   skippable?: boolean
-  /** F5: human label for the always-on readiness line (model id / ASR mode / 未启用). */
+  /** Optional model or runtime label from the readiness probe. */
   label?: string | null
-  /** F5: F2 trial result on the analysis connection. null/undefined = never run. */
-  trial_ok?: boolean | null
+}
+
+export interface HardwareTier {
+  ram_tier: '<=8gb' | '16gb' | '32gb+' | 'unknown'
+  gpu_tier: 'apple_silicon' | 'discrete' | 'integrated' | 'cpu_only' | 'unknown'
+  low_spec: boolean
+}
+
+type HardwareTierListener = (hardware: HardwareTier) => void
+let cachedHardwareTier: HardwareTier | null = null
+const hardwareListeners = new Set<HardwareTierListener>()
+
+export function registerHardwareTier(hardware?: HardwareTier | null): void {
+  if (!hardware) return
+  cachedHardwareTier = hardware
+  for (const listener of hardwareListeners) {
+    try { listener(hardware) } catch { /* ignore */ }
+  }
+}
+
+export function getHardwareTier(): HardwareTier | null {
+  return cachedHardwareTier
+}
+
+export function isLowSpecHardware(): boolean {
+  if (cachedHardwareTier) return Boolean(cachedHardwareTier.low_spec)
+  if (typeof window !== 'undefined') {
+    const hw = (window as unknown as { __AUTOCLIP_HARDWARE_TIER__?: HardwareTier | null }).__AUTOCLIP_HARDWARE_TIER__
+    if (hw) return Boolean(hw.low_spec)
+  }
+  return false
+}
+
+export function subscribeHardwareTier(listener: HardwareTierListener): () => void {
+  hardwareListeners.add(listener)
+  if (cachedHardwareTier) {
+    try { listener(cachedHardwareTier) } catch { /* ignore */ }
+  }
+  return () => { hardwareListeners.delete(listener) }
 }
 
 export interface ImportReadiness {
   analysis_mode: AnalysisMode
   ready: boolean
+  /** Required by batch submissions so an older backend cannot silently ignore operation IDs. */
+  batch_import_receipts?: boolean
+  /** Coarse hardware tier buckets for telemetry and <=8GB low-spec guardrails. */
+  hardware?: HardwareTier | null
   /** Older or partial backends may omit the object or single checks (AUTOCLIP-FRONTEND-C). */
   checks?: {
     analysis?: ReadinessCheck | null
@@ -41,7 +82,7 @@ export interface SubmissionOptions {
 }
 
 /** Analysis is missing a usable model. A failed validation stays on the import zone. */
-export const NOT_CONFIGURED_CODES = ['not_configured', 'no_model', 'invalid_connection'] as const
+export const NOT_CONFIGURED_CODES = ['not_configured', 'invalid_connection'] as const
 
 export function analysisNeedsSetup(report: ImportReadiness | null | undefined): boolean {
   const analysis = report?.checks?.analysis
@@ -70,7 +111,7 @@ export function visibleIssues(report: ImportReadiness | null, hasSubtitle: boole
   const skipTranscription = options.allowLinkWithoutWhisper && options.source !== 'file'
   return ORDER.flatMap(key => {
     const check = report.checks?.[key]
-    if (!check || check.ok || (key === 'transcription' && (hasSubtitle || skipTranscription))) return []
+    if (!check || check.ok || (key === 'transcription' && (hasSubtitle || skipTranscription || check.skippable))) return []
     return [{ key, ...check }]
   })
 }
@@ -120,7 +161,8 @@ export function repairDestination(repair: RepairAction): string | null {
 export function asrReadinessProperties(report: ImportReadiness | null, hasSubtitle: boolean): Record<string, unknown> {
   const checks = report && report.checks
   const transcription = checks && checks.transcription
-  const code = transcription && typeof transcription.code === 'string' ? transcription.code : undefined
+  const reason = transcription?.code
+  const code = reason === 'validation_failed' || reason === 'model_validation_failed' ? 'cloud_not_configured' : reason
   let provider = 'whisper_local'
   if (typeof code === 'string' && code.indexOf('sensevoice') === 0) provider = 'sensevoice_local'
   else if (typeof code === 'string' && code.indexOf('cloud') === 0) provider = 'cloud'
@@ -163,86 +205,4 @@ export async function probeReadiness(load: () => Promise<ImportReadiness | null>
     } catch { /* retry */ }
   }
   return null
-}
-
-
-export type ReadinessLineKey = 'analysis' | 'transcription' | 'visual' | 'ffmpeg'
-
-export type ReadinessLineMark = 'ok' | 'fail' | 'dash' | 'warn'
-
-export interface ReadinessLineItem {
-  key: ReadinessLineKey
-  /** Chinese source prefix: 模型 / 转写 / 画面 / FFmpeg */
-  title: string
-  mark: ReadinessLineMark
-  /** Display name after the mark (model id, 本地 small, 未启用, …). */
-  detail: string
-  /** Extra badge after detail, e.g. 「⚠ 未通过试跑」. */
-  badge?: string
-  repair: RepairAction
-  /** When true, show a one-click fix control next to the item. */
-  needsFix: boolean
-}
-
-const LINE_TITLES: Record<ReadinessLineKey, string> = {
-  analysis: '模型',
-  transcription: '转写',
-  visual: '画面',
-  ffmpeg: 'FFmpeg',
-}
-
-/** Default settings jump for a line item when the check has no repair action (still clickable in F5). */
-const LINE_DEFAULT_REPAIR: Record<ReadinessLineKey, RepairAction> = {
-  analysis: 'settings_ai',
-  transcription: 'settings_transcription',
-  visual: 'settings_vision',
-  ffmpeg: 'none',
-}
-
-/** Build the four always-visible F5 readiness line items from a report. */
-export function readinessLineItems(report: ImportReadiness | null | undefined): ReadinessLineItem[] {
-  const checks = report?.checks
-  return (['analysis', 'transcription', 'visual', 'ffmpeg'] as const).map(key => {
-    const check = checks?.[key]
-    const title = LINE_TITLES[key]
-    const detail = (check?.label || '').trim() || defaultDetail(key, check)
-    const checkRepair = (check?.repair || 'none') as RepairAction
-    // Click always jumps to the matching settings section; needsFix only when the check itself is ✗.
-    const repair = checkRepair !== 'none' ? checkRepair : LINE_DEFAULT_REPAIR[key]
-    if (!check) {
-      return { key, title, mark: 'dash' as const, detail: '…', repair: LINE_DEFAULT_REPAIR[key], needsFix: false }
-    }
-    if (key === 'visual' && (check.code === 'not_required' || check.code === 'optional')) {
-      return { key, title, mark: 'dash', detail: detail || '未启用', repair, needsFix: false }
-    }
-    if (check.ok) {
-      const badge = key === 'analysis' && check.trial_ok === false ? '⚠ 未通过试跑' : undefined
-      return {
-        key, title,
-        mark: 'ok',
-        detail,
-        badge,
-        repair,
-        needsFix: false,
-      }
-    }
-    return {
-      key, title,
-      mark: 'fail',
-      detail,
-      badge: key === 'analysis' && check.trial_ok === false ? '⚠ 未通过试跑' : undefined,
-      repair,
-      needsFix: checkRepair !== 'none',
-    }
-  })
-}
-
-function defaultDetail(key: ReadinessLineKey, check: ReadinessCheck | null | undefined): string {
-  if (key === 'ffmpeg') return 'FFmpeg'
-  if (key === 'visual') return '未启用'
-  if (key === 'transcription') {
-    if (check?.model) return `本地 ${check.model}`
-    return '转写'
-  }
-  return check?.model || '—'
 }

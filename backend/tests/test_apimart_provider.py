@@ -132,7 +132,7 @@ def test_apimart_preset_is_an_openai_compatible_sponsor():
     assert preset.default_model == ""
     assert preset.catalog == ()
     assert preset.catalog_image == ()
-    assert preset.candidates["analysis"] == ("qwen3.8-flash", "gemini-3.8-flash", "deepseek-v4-flash")
+    assert preset.candidates["analysis"] == ("deepseek-v4-flash", "qwen3.8-flash", "gemini-3.8-flash")
     assert preset.candidates["vision"] == ("qwen3.8-flash", "gemini-3.8-flash")
     assert preset.candidates["image"] == ()
     # Catalog badges declare language / image / video. Empty image lists stay empty:
@@ -150,14 +150,12 @@ def test_live_list_uses_capability_tags_and_drops_non_chat_models():
     http = _http(LIVE_LIST)
     result = fetch_provider_models(base_url=BASE, api_key=SECRET, provider="apimart", http=http)
     assert result.ok
-    assert result.models[:3] == ["qwen3.8-flash", "gemini-3.8-flash", "deepseek-v4-flash"]
+    assert result.models[:3] == ["deepseek-v4-flash", "qwen3.8-flash", "gemini-3.8-flash"]
     assert set(result.models) == set(CHAT_IDS)
-    # Vision/Omni adds multimodal. A Text tag is not stored and does not veto.
-    assert result.capabilities == {
-        "chatgpt-4o-latest": "multimodal",
-        "gpt-4-vision-preview": "multimodal",
-    }
-    assert result.recommended["analysis"] == ["qwen3.8-flash", "gemini-3.8-flash", "deepseek-v4-flash"]
+    # Category tags do not prohibit image input. Explicit input modalities do.
+    assert {name for name, cap in result.capabilities.items() if cap == 'multimodal'} == set(CHAT_IDS)
+    assert result.capabilities['deepseek-v4-flash'] == 'multimodal'
+    assert result.recommended["analysis"] == ["deepseek-v4-flash", "qwen3.8-flash", "gemini-3.8-flash"]
     assert result.recommended["vision"] == ["qwen3.8-flash", "gemini-3.8-flash"]
     assert http.seen[0]["url"] == BASE + "/models?expand=category"
     assert http.seen[0]["headers"]["Authorization"] == "Bearer " + SECRET
@@ -171,7 +169,8 @@ def test_text_tag_does_not_veto_vision_and_non_chat_families_are_dropped():
     assert supports_vision("gemini-3.8-flash")
     assert supports_vision("qwen3.8-flash")
     assert supports_vision("claude-haiku-5-5")
-    assert not supports_vision("deepseek-v4-flash")
+    assert supports_vision("deepseek-v4-flash")
+    assert not supports_vision("deepseek-v4-pro")
     for name in (
         "gpt-4o-realtime-preview", "gpt-4o-mini-transcribe", "omni-moderation-latest",
         "o3-deep-research", "gpt-5-search-api", "babbage-002", "davinci-002",
@@ -182,14 +181,12 @@ def test_text_tag_does_not_veto_vision_and_non_chat_families_are_dropped():
     rows = _records(SimpleNamespace(provider="apimart"), LIVE_LIST["data"], {})
     by_id = {row["id"]: row for row in rows}
     assert set(by_id) == set(CHAT_IDS)
-    for name in ("gpt-4o", "gemini-3.8-flash", "qwen3.8-flash", "claude-haiku-5-5"):
+    for name in ("gpt-4o", "gemini-3.8-flash", "qwen3.8-flash", "claude-haiku-5-5", "deepseek-v4-flash"):
         assert by_id[name]["capability"] == "multimodal"
         assert by_id[name]["capability_source"] == "name"
         assert by_id[name]["analysis"] is True
     assert by_id["chatgpt-4o-latest"]["capability"] == "multimodal"
     assert by_id["chatgpt-4o-latest"]["capability_source"] == "provider"
-    assert by_id["deepseek-v4-flash"]["capability"] != "multimodal"
-    assert by_id["deepseek-v4-flash"]["analysis"] is True
     assert pick_available_vision_model(
         "apimart",
         CHAT_IDS,
@@ -199,7 +196,7 @@ def test_text_tag_does_not_veto_vision_and_non_chat_families_are_dropped():
         "apimart",
         ["gpt-4o"],
         capabilities={"gpt-4o": "text"},
-    ) == "gpt-4o"
+    ) is None
     assert pick_available_vision_model(
         "apimart",
         ["gpt-5-search-api", "o3-deep-research", "babbage-002", "gpt-4o-realtime-preview"],
@@ -220,7 +217,7 @@ def test_retired_model_falls_back_to_a_live_candidate_not_chatgpt_4o_latest(capl
     )
     assert alt == "qwen3.8-flash"
     assert SECRET not in caplog.text
-    assert pick_available_vision_model("apimart", ["text-only-model", "custom-vl"]) == "custom-vl"
+    assert pick_available_vision_model("apimart", ["text-only-model", "custom-vl"]) is None
 
 
 @pytest.mark.parametrize(

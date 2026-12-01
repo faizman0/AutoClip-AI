@@ -37,7 +37,7 @@ if not Path(sys.executable).resolve().is_relative_to(resources / 'python'):
 args.output_parent.mkdir(parents=True, exist_ok=True)
 root = Path(tempfile.mkdtemp(prefix='autoclip-bundle-smoke-', dir=args.output_parent)).resolve()
 print('Isolated evidence directory:', root, flush=True)
-for required in ['backend/desktop_main.py', 'backend/core/event_catalog.json', 'backend/core/failure_messages.json', 'backend/assets/fonts/NotoSansSC-Medium.ttf', 'ffmpeg/ffmpeg', 'ffmpeg/ffprobe']:
+for required in ['backend/desktop_main.py', 'backend/core/event_catalog.json', 'backend/core/failure_messages.json', 'backend/assets/fonts/NotoSansSC-Medium.ttf', 'backend/assets/models/human_segmentation_pphumanseg_2023mar.onnx', 'ffmpeg/ffmpeg', 'ffmpeg/ffprobe']:
     if not (resources / required).is_file():
         parser.error('Missing bundled runtime file: ' + required)
 os.environ.update(AUTOCLIP_DATA_DIR=str(root/'data'),AUTOCLIP_APP_DIR=str(root/'data'),AUTOCLIP_DESKTOP_MODE='true',AUTOCLIP_MODE='desktop',DATABASE_URL='sqlite:///'+str(root/'isolated.sqlite'),SENTRY_DSN='',AUTOCLIP_FFMPEG_PATH=str(resources/'ffmpeg/ffmpeg'),AUTOCLIP_FFPROBE_PATH=str(resources/'ffmpeg/ffprobe'))
@@ -48,6 +48,14 @@ assert Path(backend.__file__).resolve().is_relative_to(resources), "Backend impo
 from backend.core.event_catalog import catalog_path, load_catalog
 assert catalog_path() == resources/'backend/core/event_catalog.json'
 assert load_catalog().get('events'), 'Bundled event catalog is unreadable'
+from backend.utils.ffmpeg_utils import ytdlp_ffmpeg_options
+from yt_dlp.utils._jsruntime import NodeJsRuntime
+ytdlp_opts = ytdlp_ffmpeg_options()
+assert Path(ytdlp_opts.get('ffmpeg_location', '')).resolve() == (resources/'ffmpeg/ffmpeg').resolve(), ytdlp_opts
+node_path = (ytdlp_opts.get('js_runtimes') or {}).get('node', {}).get('path', '')
+assert node_path and Path(node_path).resolve().is_relative_to(resources/'python'), ytdlp_opts
+node_info = NodeJsRuntime(node_path).info
+assert node_info is not None and node_info.supported, node_info
 from backend.services.studio.models import Draft,Scene
 from backend.services.studio.render import render_draft
 from backend.services.studio.store import directory

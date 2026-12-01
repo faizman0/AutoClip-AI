@@ -15,7 +15,7 @@ from backend.services.studio.models import Draft, Preferences, Scene
 from backend.services.studio.project_completion import sync_project_completion
 from backend.services.studio.intelligence import analyze, make_drafts, VisionRequestError
 from backend.services.studio.render import render_draft
-from backend.services.studio.templates.spec import HTML_TEMPLATE_IDS
+from backend.services.studio.templates import registry as template_registry
 
 logger = logging.getLogger(__name__)
 executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='studio')
@@ -68,18 +68,34 @@ def export(project_id, draft, *, brand_outro=False, _variant_identity=None, html
     from backend.services.studio.template_choice import recorded_style
     style = recorded_style(html_template, requested_template)
     job = {'job_id': uuid.uuid4().hex, 'status': 'queued', 'percent': 0, 'draft_id': draft.id, 'title': draft.title, 'revision': draft.revision, 'brand_outro': brand_outro, 'created_at': store.now(), 'instance': store.INSTANCE, 'snapshot': draft.model_dump(), **style}
-    if html_template in HTML_TEMPLATE_IDS and style['template'] in HTML_TEMPLATE_IDS:
+    if template_registry.is_html_template(html_template) and template_registry.is_html_template(style['template']):
         job['html_template'] = html_template
         job['html_safe_area'] = safe_area
     elif html_fallback == 'rank':
         job['html_fallback'] = 'rank'
-        if requested_template in HTML_TEMPLATE_IDS:
+        if template_registry.is_html_template(requested_template):
             job['requested_template'] = requested_template
     if _variant_identity is not None:
         job['variant_links'] = [list(_variant_identity)]
+    def same_render(candidate):
+        if candidate.get('status') not in ('queued', 'running') or candidate.get('draft_id') != draft.id:
+            return False
+        if candidate.get('brand_outro', False) != brand_outro:
+            return False
+        for key in ('html_template', 'html_fallback', 'html_safe_area'):
+            if candidate.get(key) != job.get(key):
+                return False
+        previous_request = candidate.get('requested_template') or candidate.get('html_template') or 'classic'
+        if previous_request != job['requested_template']:
+            return False
+        # Read older snapshots with the same optional-field defaults as the incoming draft.
+        try:
+            return Draft.model_validate(candidate.get('snapshot')) == draft
+        except ValueError:
+            return False
+
     def add(data):
-        active = next((j for j in data['jobs'] if j['status'] in ('queued', 'running') and j.get('snapshot') == job['snapshot']
-                       and j.get('brand_outro', False) == brand_outro), None)
+        active = next((candidate for candidate in data['jobs'] if same_render(candidate)), None)
         if active:
             if _variant_identity is not None and list(_variant_identity) not in active.get('variant_links', []):
                 active.setdefault('variant_links', []).append(list(_variant_identity))
@@ -236,7 +252,7 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
                 render_kwargs.update(html_template=html_template, features=features, safe_area=safe_area)
             elif html_fallback:
                 render_kwargs.update(html_fallback=html_fallback, features=features)
-                if requested_template in HTML_TEMPLATE_IDS:
+                if template_registry.is_html_template(requested_template):
                     render_kwargs['requested_template'] = requested_template
             result = render_draft(
                 project_id, source(project_id), draft, job_id, lambda p: update(percent=p),
@@ -258,6 +274,10 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
         _sync_variant_status(project_id, job_id, 'completed')
         _schedule_qa()
     except project_cancellation.JobStopped:
+        if render_saved:
+            with suspend_clip_job_budget():
+                _sync_variant_status(project_id, job_id, 'completed')
+            return
         with project_cancellation.record_stop():
             try:
                 update(status='cancelled', error_code='cancelled', duration_ms=round((monotonic() - started) * 1000))
@@ -386,10 +406,17 @@ def _classify_landed_source(video, options=None):
         raise failure
 
 
+_NON_SPEECH_SUBTITLE_KEYS = frozenset({'danmaku', 'live_chat'})
+
+
 def _platform_subtitle_code(info):
-    """Language-matched manual subtitle code from yt-dlp info (not auto-captions)."""
+    """Language-matched manual subtitle code from yt-dlp info (not auto-captions or danmaku)."""
     language = str((info or {}).get('language') or '').lower()
-    manual = (info or {}).get('subtitles') or {}
+    manual = {
+        c: tracks
+        for c, tracks in ((info or {}).get('subtitles') or {}).items()
+        if str(c).lower() not in _NON_SPEECH_SUBTITLE_KEYS
+    }
     return next(
         (c for c in manual if language and (c.lower() == language or c.lower().split('-')[0] == language)),
         None,
@@ -732,7 +759,8 @@ def _snapshotted_captions(generation) -> bool:
     return bool(generation['output_captions'])
 
 
-def _apply_strategy(draft, strategy_id, *, burned_subtitles=False, layout=None, output_captions=True):
+def _apply_strategy(draft, strategy_id, *, burned_subtitles=False, layout=None, output_captions=True,
+                    source_lang=None, burned_language=None):
     """Materialize platform packaging defaults without reinterpreting content.
 
     When the source already has subtitles in the picture, do not stack a second track, and
@@ -756,8 +784,14 @@ def _apply_strategy(draft, strategy_id, *, burned_subtitles=False, layout=None, 
     )
     if strategy.template == 'landscape' and strategy_id != 'original' and value.get('language', 'source') == 'source':
         # No template packaging here: the legacy captions and hook are translated at render time
-        # (skipped when already in this language), so English YouTube never burns Chinese text.
-        value['language'] = strategy.audience_language
+        # (skipped when already in this language), so English YouTube never burns Chinese text
+        # while Japanese footage keeps Japanese captions unless burned English captions exist.
+        from backend.services.studio.packaging import effective_audience_language
+        value['language'] = effective_audience_language(
+            strategy.audience_language,
+            source_lang or 'other',
+            burned_language=burned_language,
+        )
     if burned_subtitles:
         value['subtitles'] = False
     if not output_captions:
@@ -800,7 +834,17 @@ def _complete_thought_bounds(project_id, clips):
     except Exception:  # noqa: BLE001
         call = None
     with llm_usage.stage('boundaries'), llm_usage.timed('boundaries'):
-        return boundaries.refine_clips(rows, clips, call, boundaries.audio_silences(source(project_id)) if audio.has_audio(source(project_id)) else None)
+        import subprocess
+        silences = None
+        try:
+            src = source(project_id)
+            if audio.has_audio(src):
+                silences = boundaries.audio_silences(src)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # Optional silence snapping must never abort production if ffprobe/ffmpeg
+            # hits a transient Windows OSError (PYTHON-FASTAPI-8K).
+            logger.warning('audio silence probe unavailable for project %s; continuing without silence snap', project_id)
+        return boundaries.refine_clips(rows, clips, call, silences)
 
 
 MAX_DRAFT_OVERLAP = 0.5  # share of the shorter clip two content drafts may have in common
@@ -832,75 +876,158 @@ def _distinct_ranges(picked, bounds):
     return [(picked[i][0], *kept[i]) for i in sorted(kept)]
 
 
+def _drafts_from_content_clips(
+    project_id,
+    clips,
+    prefs,
+    source_duration,
+    window=None,
+    *,
+    origin='auto-content',
+    include_score=True,
+):
+    from backend.utils.text_processor import TextProcessor
+    picked = []
+    for clip in clips or []:
+        if not isinstance(clip, dict):
+            continue
+        try:
+            start = float(clip.get('start_time_seconds')) if clip.get('start_time_seconds') is not None else TextProcessor.time_to_seconds(clip['start_time'])
+            end = float(clip.get('end_time_seconds')) if clip.get('end_time_seconds') is not None else TextProcessor.time_to_seconds(clip['end_time'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        picked.append((clip, start, end))
+    if not picked:
+        return []
+    bounds = _complete_thought_bounds(project_id, [(s, e) for _, s, e in picked])
+    win_start = win_end = None
+    if isinstance(window, dict) and window.get('end') is not None:
+        try:
+            win_start = float(window.get('start', 0) or 0)
+            win_end = float(window['end'])
+            if win_end <= win_start:
+                win_start = win_end = None
+        except (TypeError, ValueError):
+            win_start = win_end = None
+    drafts = []
+    for clip, start, end in _distinct_ranges(picked, bounds):
+        # Transcript timestamps can run past the final video frame. Keep valid content
+        # from that clip, and never let one invalid range discard the whole batch.
+        if source_duration > 0:
+            end = min(end, source_duration)
+        # T2: drop clips that fall entirely outside the requested source_window.
+        if win_start is not None and win_end is not None:
+            if end <= win_start or start >= win_end:
+                continue
+            start = max(start, win_start)
+            end = min(end, win_end)
+            if end <= start:
+                continue
+        try:
+            scene = Scene(
+                id=uuid.uuid4().hex,
+                label=str(clip.get('generated_title') or clip.get('outline') or '内容片段')[:120],
+                start=start,
+                end=end,
+                evidence=str(clip.get('recommend_reason') or clip.get('recommendation_reason') or '')[:1000],
+            )
+            if source_duration > 0:
+                intelligence.validate_scenes([scene], source_duration)
+        except (KeyError, TypeError, ValueError):
+            continue
+        row = Draft(
+            id=uuid.uuid4().hex, title=scene.label, scenes=[scene], origin=origin,
+            language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit',
+            subtitles=True,
+        ).model_dump()
+        if include_score:
+            row[SCORE_KEY] = _score(clip)
+        drafts.append(row)
+    return drafts
+
+
 def _content_drafts(project_id, plan, video, platforms=()):
     """Create drafts once from the selected content route, before platform derivation."""
     route = plan.get('recommended_analysis', 'subtitle')
     prefs = Preferences.model_validate(plan['preferences'])
     if route == 'subtitle' or prefs.goal == 'content':
         from backend.services.platform_strategy import long_form_minimum
+        from backend.services.studio.planning import VISUAL_MAX_SOURCE_SEC
         min_sec, label = long_form_minimum(platforms)
         # Pass the minimum only when a long platform asked for it. A two-argument mock
         # still matches every short-platform import.
-        clips = run_content(project_id, video, min_sec, label) if min_sec else run_content(project_id, video)
-        from backend.utils.text_processor import TextProcessor
-        picked = []
-        for clip in clips:
+        if not min_sec and prefs.goal == 'highlight' and (plan.get('local_evidence') or {}).get('commentary'):
+            from backend.pipeline.failures import PipelineFailure
+            from backend.services.studio.game_highlights import subtitle_drafts
+            selection = []
+            can_frame_review = (
+                (plan.get('analysis_preferences') or {}).get('analysis_mode') == 'auto'
+                and not plan.get('degrade_reason')
+                and (plan.get('source_duration') or 0) <= VISUAL_MAX_SOURCE_SEC
+            )
             try:
-                start = float(clip.get('start_time_seconds')) if clip.get('start_time_seconds') is not None else TextProcessor.time_to_seconds(clip['start_time'])
-                end = float(clip.get('end_time_seconds')) if clip.get('end_time_seconds') is not None else TextProcessor.time_to_seconds(clip['end_time'])
-            except (KeyError, TypeError, ValueError):
-                continue
-            picked.append((clip, start, end))
-        bounds = _complete_thought_bounds(project_id, [(s, e) for _, s, e in picked])
-        source_duration = float(intelligence._probe(video).get('duration') or 0)
-        window = (plan.get('overrides') or {}).get('source_window')
-        win_start = win_end = None
-        if isinstance(window, dict) and window.get('end') is not None:
-            try:
-                win_start = float(window.get('start', 0) or 0)
-                win_end = float(window['end'])
-                if win_end <= win_start:
-                    win_start = win_end = None
-            except (TypeError, ValueError):
-                win_start = win_end = None
-        drafts = []
-        for clip, start, end in _distinct_ranges(picked, bounds):
-            # Transcript timestamps can run past the final video frame. Keep valid content
-            # from that clip, and never let one invalid range discard the whole batch.
-            end = min(end, source_duration)
-            # T2: drop clips that fall entirely outside the requested source_window.
-            if win_start is not None and win_end is not None:
-                if end <= win_start or start >= win_end:
-                    continue
-                start = max(start, win_start)
-                end = min(end, win_end)
-                if end <= start:
-                    continue
-            try:
-                scene = Scene(
-                    id=uuid.uuid4().hex,
-                    label=str(clip.get('generated_title') or clip.get('outline') or '内容片段')[:120],
-                    start=start,
-                    end=end,
-                    evidence=str(clip.get('recommend_reason') or clip.get('recommendation_reason') or '')[:1000],
+                drafts = subtitle_drafts(video, prefs, plan['source_duration'], (plan.get('overrides') or {}).get('instruction', ''),
+                                         auto_frame_review=can_frame_review,
+                                         selection_log=selection)
+                return (drafts, [], {'selection': selection}) if selection else drafts
+            except PipelineFailure as error:
+                source_duration = float(intelligence._probe(video).get('duration') or 0)
+                analysis_mode = (plan.get('analysis_preferences') or {}).get('analysis_mode') or 'auto'
+                requested_goal = (plan.get('overrides') or {}).get('goal') or 'auto'
+                can_visual_fallback = (
+                    error.code == 'transcription_empty'
+                    and analysis_mode != 'subtitle'
+                    and requested_goal != 'content'
+                    and 0 < source_duration <= VISUAL_MAX_SOURCE_SEC
+                    and intelligence.source_frame_analysis_allowed()
                 )
-                intelligence.validate_scenes([scene], source_duration)
-            except (KeyError, TypeError, ValueError):
-                continue
-            drafts.append({**Draft(
-                id=uuid.uuid4().hex, title=scene.label, scenes=[scene], origin='auto-content',
-                language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit',
-                subtitles=True,
-            ).model_dump(), SCORE_KEY: _score(clip)})
-        if not drafts:
-            raise UserFacingError('没有提取到可渲染的内容片段，请检查字幕或重新导入')
-        return drafts
+                if not can_visual_fallback:
+                    raise
+                logger.info('Gameplay commentary transcription empty on %s; falling back to visual highlight analysis', project_id)
+                route = 'visual'
+                prefs = prefs.model_copy(update={'goal': 'highlight'})
+        if route == 'subtitle' or prefs.goal == 'content':
+          try:
+            clips = run_content(project_id, video, min_sec, label) if min_sec else run_content(project_id, video)
+          except ContentPipelineFailure as error:
+            source_duration = float(intelligence._probe(video).get('duration') or 0)
+            analysis_mode = (plan.get('analysis_preferences') or {}).get('analysis_mode') or 'auto'
+            requested_goal = (plan.get('overrides') or {}).get('goal') or 'auto'
+            can_visual_fallback = (
+                error.code == 'transcription_empty'
+                and analysis_mode != 'subtitle'
+                and requested_goal != 'content'
+                and 0 < source_duration <= VISUAL_MAX_SOURCE_SEC
+                and intelligence.source_frame_analysis_allowed()
+            )
+            if not can_visual_fallback:
+                raise
+            logger.info('Transcription empty on %s; falling back to visual highlight analysis', project_id)
+            route = 'visual'
+            prefs = prefs.model_copy(update={'goal': 'highlight'})
+          else:
+            source_duration = float(intelligence._probe(video).get('duration') or 0)
+            drafts = _drafts_from_content_clips(
+                project_id,
+                clips,
+                prefs,
+                source_duration,
+                window=(plan.get('overrides') or {}).get('source_window'),
+                origin='auto-content',
+                include_score=True,
+            )
+            if not drafts:
+                raise UserFacingError('没有提取到可渲染的内容片段，请检查字幕或重新导入')
+            return drafts
     if route != 'visual':
         raise UserFacingError('没有可用的自动分析路径，请检查模型设置后重试')
     if not intelligence.ready():
         raise UserFacingError('请先在设置中配置视觉理解模型')
     try:
-        events, coverage = analyze(video, prefs)
+        if plan.get('content_type') == 'gameplay' and prefs.goal == 'highlight':
+            events, coverage = analyze(video, prefs, gameplay=True)
+        else:
+            events, coverage = analyze(video, prefs)
         drafts = make_drafts(events, prefs, plan.get('overrides', {}).get('instruction', ''), source_duration=intelligence._probe(video).get('duration'))
         window = (plan.get('overrides') or {}).get('source_window')
         if isinstance(window, dict) and window.get('end') is not None:
@@ -1000,7 +1127,7 @@ def _burned_caption_language(video, found, title=''):
         return None
     from backend.services.studio.packaging import source_language
     guess = source_language([title]) if title else None
-    guess = guess if guess in ('zh', 'en') else None
+    guess = guess if guess in ('zh', 'en', 'ja') else None
     if not intelligence.source_frame_analysis_allowed():
         return guess
     import base64
@@ -1045,6 +1172,15 @@ def _speaker_framing(value, video, *, window=None, wait_sec=120, scans=None, cue
     Returns (scenes, framing): `speaker` when faces drive the crop, `full_frame` when the clip has
     nobody to follow, `full_frame_pending` when the detector is not available yet.
     """
+    from backend.core.job_budget import ensure_clip_job_budget, pause_clip_job_budget
+    ensure_clip_job_budget()
+    # Detector installation, frame decoding and face tracking are local work, just like
+    # Whisper and encoding. Preserve the remaining request budget even on fallback.
+    with pause_clip_job_budget():
+        return _local_speaker_framing(value, video, window=window, wait_sec=wait_sec, scans=scans, cues=cues)
+
+
+def _local_speaker_framing(value, video, *, window, wait_sec, scans, cues):
     from backend.services.studio import framing
     deadline = monotonic() + wait_sec
     while not framing.is_installed() and framing.get_status().get('status') == 'installing' and monotonic() < deadline:
@@ -1140,11 +1276,27 @@ def _apply_framing(project_id, value, strategy_id, video, burned, cache, portrai
     return {**value, 'scenes': scenes, 'layout': layout}, framing
 
 
-def _audience_title(value, strategy_id, post):
+def _draft_source_language(value, cache) -> str:
+    """Detect the clip's spoken/subtitle language from cached SRT rows (falling back to draft text)."""
+    from backend.services.studio import packaging
+    entries = (cache or {}).get('entries') or []
+    lines = packaging.draft_lines(entries, value.get('scenes') or []) if entries else []
+    if lines:
+        return packaging.source_language([line['text'] for line in lines])
+    return packaging.source_language([str(value.get('title') or ''), str(value.get('hook') or '')])
+
+
+def _audience_title(value, strategy_id, post, *, source_lang=None, burned_language=None):
     """The version's title in its audience's language: clip titles are written in Chinese."""
     from backend.services.platform_strategy import platform_strategy
-    from backend.services.studio.packaging import CJK
-    if platform_strategy(strategy_id).audience_language != 'en' or not CJK.search(value.get('title') or ''):
+    from backend.services.studio.packaging import CJK, effective_audience_language
+    pkg_audience = (value.get('packaging') or {}).get('audience_language')
+    audience = pkg_audience or effective_audience_language(
+        platform_strategy(strategy_id).audience_language,
+        source_lang or 'other',
+        burned_language=burned_language,
+    )
+    if audience != 'en' or not CJK.search(value.get('title') or ''):
         return value
     from backend.services.studio.packaging import foreign_for
     lines = (value.get('packaging') or {}).get('title_lines') or []
@@ -1163,81 +1315,182 @@ def _content_key(value):
 def _posts_for(project_id, items, cache):
     """{(content key, strategy id): post copy}: one model call per clip covering all its platforms, side by side."""
     from backend.pipeline.concurrency import map_chunks
+    from backend.core.job_budget import JobDurationExceeded, clip_step_budget, ensure_clip_job_budget
+    from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted
+    from threading import Lock
     from backend.services.studio import packaging, post_copy
     _packaging_inputs(project_id, cache)
     clips = {}
     for strategy_id, value in items:
         clips.setdefault(_content_key(value), (value, []))[1].append(strategy_id)
+    completed = {}
+    completed_lock = Lock()
 
     def one(entry):
         key, (value, platforms) = entry
         lines = [line['text'] for line in packaging.draft_lines(cache['entries'], value['scenes'])]
         title = ((value.get('packaging') or {}).get('title_lines') and ''.join(value['packaging']['title_lines'])) or value.get('title', '')
-        return key, post_copy.build_posts(title, lines, platforms, source=cache.get('names', ''))
+        posts = post_copy.build_posts(title, lines, platforms, source=cache.get('names', ''),
+                                      burned_language=cache.get('burned_language'))
+        if (cache.get('gameplay') and 'original' in posts
+                and value.get('origin') in ('subtitle-highlight', 'visual-highlight')):
+            # The original-format publish card shares the reviewed clip title.
+            # Platform adaptations keep their own language and length contracts.
+            posts['original']['title'] = post_copy.fallback(value['title'], 'original')['title']
+        with completed_lock:
+            completed[key] = posts
 
     try:
-        with llm_usage.stage('post_copy'):
-            results = map_chunks(one, clips.items())
+        # Publishing descriptions are optional. A small model can keep streaming
+        # them indefinitely; do not spend the entire generation budget before
+        # any of the already prepared videos can enter rendering.
+        with clip_step_budget(post_copy.POST_COPY_BUDGET_SEC, reserve_seconds=30), llm_usage.stage('post_copy'):
+            map_chunks(one, clips.items(), stop_on_error=True)
+    except JobDurationExceeded:
+        ensure_clip_job_budget()  # parent expiration remains a real job failure
+        logger.warning('Post copy step timed out; keeping completed copy and rendering prepared clips')
+    except (JobStopped, ProjectDeleted, ServiceRestarted):
+        raise
     except Exception as error:  # noqa: BLE001 - copy is never a blocker
         logger.warning('Post copy failed: %s', type(error).__name__)
-        return {}
-    return {(key, platform): post for key, by_platform in results for platform, post in by_platform.items()}
+    return {(key, platform): post for key, by_platform in completed.items() for platform, post in by_platform.items()}
 
 
 def _design_covers(project_id, draft, job_id):
     """Design the cover of every variant this render belongs to; never fails the render."""
+    from backend.services.obs.billing import is_obs
+    if is_obs(project_id):
+        return
     from backend.services.studio import publish_kit
     state = store.read(project_id)
     targets = [item for item in state.get('output_variants', []) if item.get('render_job_id') == job_id]
+    if not targets:
+        # Standalone editor exports have no platform variant or publish kit.
+        from backend.services import cover
+        job = next((j for j in state.get('jobs', []) if j['job_id'] == job_id), {})
+        result = job.get('result') or {}
+        if not job or job.get('variant_links'):
+            return
+        platform = 'douyin' if result.get('height', 0) > result.get('width', 0) else 'bilibili'
+        try:
+            clip = publish_kit.clip_id(job_id)
+            if not cover.get_cover(project_id, clip, platform):
+                cover.generate_cover(project_id=project_id, clip_id=clip, platform=platform)
+        except Exception as error:  # The saved video is usable and its cover can be retried.
+            logger.warning('Export cover failed: %s', type(error).__name__)
+        return
     designed = []
     for variant in targets:
         try:
             publish_kit.design_cover(project_id, source(project_id), draft.model_dump() if hasattr(draft, 'model_dump') else draft,
-                                     job_id, variant['strategy_id'], (variant.get('post') or {}).get('title', ''))
+                                     job_id, variant['strategy_id'], (variant.get('post') or {}).get('title', ''), variant_id=variant['id'])
             designed.append(variant['id'])
-        except Exception as error:  # noqa: BLE001 - the video is done; the cover can be redone from the card
-            logger.warning('Cover design failed: %s', type(error).__name__)
+        except Exception as error:  # Use the exported video if the original frame is unavailable.
+            store.raise_owned_read_error(error)
+            try:
+                publish_kit.redesign_local_cover(project_id, job_id, variant['strategy_id'],variant_id=variant['id'])
+                designed.append(variant['id'])
+            except Exception as fallback_error:
+                store.raise_owned_read_error(fallback_error)
+                logger.warning('Cover design failed: %s / %s', type(error).__name__, type(fallback_error).__name__)
     if designed:
         def mark(data):
             for item in data.get('output_variants', []):
-                if item['id'] in designed and item.get('cover') != 'ai':
+                if item['id'] in designed and item.get('render_job_id') == job_id and item.get('cover') != 'ai':
                     item['cover'] = 'design'
         store.change(project_id, mark)
-        for variant in targets:
-            if variant['id'] in designed:
-                request_ai_cover(project_id, variant['id'])
+    for variant in targets:
+        try:
+            request_ai_cover(project_id, variant['id'], job_id)
+        except Exception as error:  # Optional AI cover config/dispatch errors must never fail a completed render.
+            from backend.core import project_cancellation
+            if isinstance(error, (project_cancellation.ProjectDeleted, project_cancellation.JobStopped)):
+                raise
+            store.raise_owned_read_error(error)
+            logger.warning('Optional AI cover request skipped after render: %s', type(error).__name__)
 
 
-cover_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='studio-cover')
+# Cap background cover work to 1 worker so PIL/OpenCV jobs do not spike RAM alongside renders on 8GB machines.
+cover_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='studio-cover')
 
 
-def request_ai_cover(project_id, variant_id):
+def request_ai_cover(
+    project_id, variant_id, render_job_id=None, *, allow_local=False, options=None, title=None, allow_reference_once=False
+):
     """Share one tracked AI task between automatic covers and requests from the output card."""
     from backend.services import cover
+
     cfg = cover.load_config()
-    if not (cfg.enabled and cfg.configured and cfg.allow_send_frame):
+    from backend.services import cover_brief as cb
+    from backend.services.studio import publish_kit
+
+    explicit = render_job_id is None and not allow_local
+    if explicit and options is None:
+        options = cb.Options(mode="editorial_edit")
+    mode = options.mode if options else getattr(cfg, "design_mode", "crop_grade_text_only")
+    can_send = cfg.allow_send_frame or bool(allow_reference_once)
+    use_model = mode == "editorial_edit" and cfg.enabled and cfg.configured and can_send
+    if not (use_model or allow_local):
+        logger.info(
+            "AI cover skipped: project=%s variant=%s mode=%s enabled=%s configured=%s allow_send_frame=%s allow_reference_once=%s model=%s",
+            project_id, variant_id, mode, cfg.enabled, cfg.configured, cfg.allow_send_frame, bool(allow_reference_once), getattr(cfg, "model", ""),
+        )
         return None
     job_id = uuid.uuid4().hex
 
     def claim(data):
-        variant = next((item for item in data['output_variants'] if item['id'] == variant_id), None)
+        variant = next((item for item in data["output_variants"] if item["id"] == variant_id), None)
         if variant is None:
-            raise FileNotFoundError('成片版本不存在')
-        active = variant.get('cover_job')
-        if active and active['status'] in ('queued', 'running'):
+            raise FileNotFoundError("成片版本不存在")
+        if render_job_id and variant.get("render_job_id") != render_job_id:
+            return None
+        active = variant.get("cover_job")
+        signature = [title, options.model_dump() if options else None, bool(allow_reference_once)]
+        if (
+            active
+            and active.get("design_request") == signature
+            and active.get("render_job_id", variant.get("render_job_id")) == variant.get("render_job_id")
+            and active["status"] in ("queued", "running")
+        ):
             return active
-        variant['cover_job'] = {'job_id': job_id, 'status': 'queued', 'instance': store.INSTANCE}
-        return variant['cover_job']
+        variant["cover_job"] = {
+            "job_id": job_id,
+            "render_job_id": variant.get("render_job_id"),
+            "status": "queued",
+            "instance": store.INSTANCE,
+        }
+        variant["cover_job"]["reuse"] = bool(render_job_id and not allow_local)
+        variant["cover_job"]["allow_reference_once"] = bool(allow_reference_once)
+        variant["cover_job"]["design_request"] = signature
+        # Legacy records may have no rendered output yet. They have no cover slot to reserve.
+        if variant.get("render_job_id") and variant.get("strategy_id"):
+            slot = publish_kit.cd_meta_path(project_id, variant["render_job_id"], variant["strategy_id"], variant_id)
+            variant["cover_job"]["design_token"] = cb.begin(slot)
+        return variant["cover_job"]
 
     with store.lock:
         claimed = store.change(project_id, claim)
-        if claimed['job_id'] == job_id:
+        if not claimed:
+            return None
+        if claimed["job_id"] == job_id:
             try:
-                cover_executor.submit(_ai_cover_job, project_id, variant_id, job_id, _io_receipt=('cover', variant_id, job_id))
+                mode = "ai" if use_model else "local"
+                cover_executor.submit(
+                    _ai_cover_job,
+                    project_id,
+                    variant_id,
+                    job_id,
+                    mode=mode,
+                    _io_receipt=("cover", variant_id, job_id),
+                )
             except Exception as error:  # noqa: BLE001 - preserve the ready video and designed cover
-                store.remember_submission_rejection(project_id, ('cover', variant_id, job_id), error_code=studio_error_code(error))
-                logger.warning('AI cover dispatch failed: %s', type(error).__name__)
-                _update_cover_job(project_id, variant_id, job_id, status='failed', error='AI 封面任务未能启动，请重试')
+                store.remember_submission_rejection(
+                    project_id, ("cover", variant_id, job_id), error_code=studio_error_code(error)
+                )
+                logger.warning("AI cover dispatch failed: %s", type(error).__name__)
+                _update_cover_job(
+                    project_id, variant_id, job_id, status="failed", error="AI 封面任务未能启动，请重试"
+                )
         return ai_cover_status(project_id, variant_id)
 
 
@@ -1245,34 +1498,76 @@ def ai_cover_status(project_id, variant_id):
     variant = next((item for item in store.read(project_id)['output_variants'] if item['id'] == variant_id), None)
     if variant is None or not variant.get('cover_job'):
         raise FileNotFoundError('封面任务不存在')
-    return {key: value for key, value in variant['cover_job'].items() if key != 'instance'}
+    return {
+        key: value
+        for key, value in variant['cover_job'].items()
+        if key not in ('instance', 'design_request', 'design_token', 'reuse', 'allow_reference_once')
+    }
 
 
-def _update_cover_job(project_id, variant_id, job_id, **values):
+def _update_cover_job(project_id, variant_id, job_id, *, cover_kind='ai', **values):
     def update(data):
         variant = next(item for item in data['output_variants'] if item['id'] == variant_id)
         job = variant.get('cover_job') or {}
         if job.get('job_id') == job_id:
             job.update(values)
-            if values.get('status') == 'completed':
-                variant['cover'] = 'ai'
+            if values.get('status') == 'completed' and job.get('render_job_id', variant.get('render_job_id')) == variant.get('render_job_id'):
+                variant['cover'] = cover_kind
     store.change(project_id, update)
 
 
 @_tracked('ai_cover')
-def _ai_cover_job(project_id, variant_id, job_id):
+def _ai_cover_job(project_id, variant_id, job_id, *, mode="ai"):
     from backend.services.studio import publish_kit
+
+    made = False
+    cover_kind = "ai"
     try:
-        _update_cover_job(project_id, variant_id, job_id, status='running')
-        variant = next(item for item in store.read(project_id).get('output_variants', []) if item['id'] == variant_id)
-        with llm_usage.timed('ai_cover'):
-            made = publish_kit.ai_cover(project_id, variant['render_job_id'], variant['strategy_id'])
+        _update_cover_job(project_id, variant_id, job_id, status="running")
+        variant = next(
+            item for item in store.read(project_id).get("output_variants", []) if item["id"] == variant_id
+        )
+        task = variant.get("cover_job") or {}
+        if task.get("job_id") != job_id:
+            return
+        render_id = task.get("render_job_id", variant.get("render_job_id"))
+        strategy_id = variant.get("strategy_id")
+        if not render_id or not strategy_id or render_id != variant.get("render_job_id"):
+            _update_cover_job(project_id, variant_id, job_id, status="failed", error="成片版本缺少可用的渲染记录")
+            return
+        args = (project_id, render_id, strategy_id)
+        from backend.services import cover_brief as cb
+
+        design_request = task.get("design_request") or (None, None)
+        title, values = design_request[0], design_request[1]
+        params = dict(
+            title=title,
+            variant_id=variant_id,
+            reuse=task.get("reuse", False),
+            options=cb.Options.model_validate(values) if values else None,
+            request_token=task.get("design_token"),
+            allow_reference_once=bool(task.get("allow_reference_once")),
+        )
+        if mode == "ai":
+            with llm_usage.tracking(project_id), llm_usage.timed("ai_cover"):
+                result = publish_kit.ai_cover(*args, **params)
+                made = bool(result)
+                cover_kind = "design" if result in ("local_design", "source_frame") else "ai"
+        else:
+            with llm_usage.tracking(project_id):
+                publish_kit.redesign_local_cover(*args, **params)
+            cover_kind, made = "design", True
     except Exception as error:  # noqa: BLE001 - the designed cover stays
         store.raise_owned_read_error(error)
-        logger.warning('AI cover job failed: %s', type(error).__name__)
+        logger.warning("AI cover job failed: %s", type(error).__name__)
         made = False
-    _update_cover_job(project_id, variant_id, job_id, **({'status': 'completed'} if made else
-                      {'status': 'failed', 'error': 'AI 封面未生成，已保留原封面'}))
+    _update_cover_job(
+        project_id,
+        variant_id,
+        job_id,
+        cover_kind=cover_kind,
+        **({"status": "completed"} if made else {"status": "failed", "error": "AI 封面未生成，已保留原封面"}),
+    )
 
 
 def update_post(project_id, variant_id, post):
@@ -1303,24 +1598,39 @@ def _packaging_inputs(project_id, cache):
         meta = state.get('source_meta') or {}
         cache['names'] = f"{meta.get('title', '')} {meta.get('channel', '')}"
         cache['burned_language'] = (state.get('generation') or {}).get('burned_caption_language')
+        cache['gameplay'] = (state.get('plan') or {}).get('content_type') == 'gameplay'
 
 
 def _prefetch_packaging(project_id, items, burned, cache):
     """Run the packaging model calls of a batch side by side (one per distinct content and template).
 
-    Each call waits ~20 s on the model; done one after another they were ~8 minutes for 25 clips.
+    Keep completed packages when the optional phase expires; remaining drafts use
+    deterministic fallback captions so model formatting cannot block rendering.
     """
     from backend.pipeline.concurrency import map_chunks
+    from backend.core.job_budget import JobDurationExceeded, clip_step_budget, ensure_clip_job_budget
+    from backend.services.studio import packaging
     _packaging_inputs(project_id, cache)  # load shared inputs once, before the threads
     first = {}
     for strategy_id, value in items:
         strategy = _project_strategy(project_id, strategy_id)
         key = (tuple((scene['start'], scene['end']) for scene in value['scenes']), strategy.template, strategy.audience_language)
         first.setdefault(key, (strategy_id, value))
-    map_chunks(lambda item: _apply_packaging(project_id, item[1], item[0], burned, cache), first.values())
+    def one(item):
+        ensure_clip_job_budget()
+        return _apply_packaging(project_id, item[1], item[0], burned, cache)
+
+    try:
+        with clip_step_budget(packaging.PACKAGING_BUDGET_SEC, reserve_seconds=30):
+            map_chunks(one, first.values(), stop_on_error=True)
+    except JobDurationExceeded:
+        ensure_clip_job_budget()  # expiration of the whole job is still terminal
+        logger.warning('Packaging step timed out; keeping completed packages and available source captions')
+        for strategy_id, value in first.values():
+            _apply_packaging(project_id, value, strategy_id, burned, cache, allow_model=False)
 
 
-def _apply_packaging(project_id, value, strategy_id, burned, cache):
+def _apply_packaging(project_id, value, strategy_id, burned, cache, *, allow_model=True):
     """Attach template packaging (title, captions, nameplates, tags) for vertical templates.
 
     One model call per scene set and template; every vertical platform of the same audience
@@ -1342,7 +1652,7 @@ def _apply_packaging(project_id, value, strategy_id, burned, cache):
         with llm_usage.stage('packaging'):
             cache[key] = packaging.build_packaging(value, lines, strategy, burned=burned, burned_language=cache.get('burned_language'),
                                                    known_names=cache['names'],
-                                                   avoid_palettes=tuple(used[-2:]))
+                                                   avoid_palettes=tuple(used[-2:]), **({} if allow_model else {'allow_model': False}))
         if cache[key].get('palette'):
             used.append(cache[key]['palette'])
     return {**value, 'packaging': cache[key]}
@@ -1405,7 +1715,7 @@ def _auto_generate(project_id, plan):
     skipped = []
     try:
         video = source(project_id)
-        derived_drafts, variants, events = _initial_derive(project_id, plan, video, generation, platforms, branding, skipped)
+        derived_drafts, variants, events, coverage = _initial_derive(project_id, plan, video, generation, platforms, branding, skipped)
 
         def persist(data):
             if not _still_this_run(data, attempt_id, run_id):
@@ -1413,12 +1723,18 @@ def _auto_generate(project_id, plan):
             data['drafts'].extend({**draft, 'updated_at': store.now()} for draft in derived_drafts)
             if events:
                 data['events'] = events
+            if coverage and 'selection' in coverage:
+                data['generation']['game_selection'] = coverage
+            if not variants:
+                return
             attempts.own_outputs(data, variants)  # produced by this run's attempt and its plan
             data['output_variants'].extend(variants)
             data['generation'].update(status='rendering', skipped=skipped, started_at=data['generation'].get('started_at') or store.now(), **_generation_route(data.get('plan')))
             from backend.services.studio.failure_identity import carry_screening
             data['analysis'] = {**store.attempt_identity(data.get('analysis'), data.get('generation')), **carry_screening(data.get('analysis'), data.get('generation')), **_carried_progress(data.get('analysis')), 'status': 'running', 'phase': 'rendering', 'run_id': (data.get('analysis') or {}).get('run_id'), 'message': '正在生成可发布成片', 'instance': store.INSTANCE, 'created_at': store.now()}
         store.change(project_id, persist)
+        if not variants:
+            raise UserFacingError('只找到适合作为素材的短高光，已保存在下方片段列表中，可继续剪辑。')
         _dispatch_pending_variants(project_id)
     except Exception as error:
         with suspend_clip_job_budget():
@@ -1459,6 +1775,15 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
         base_drafts, events, coverage = produced
     else:
         base_drafts, events, coverage = produced, [], None
+    if (plan.get('content_type') == 'gameplay' and (plan.get('preferences') or {}).get('goal') == 'highlight'
+            and base_drafts and all(d.get('origin') in ('visual-highlight', 'subtitle-highlight')
+                                    and len(d['scenes']) == 1 for d in base_drafts)):
+        from backend.services.studio.game_edits import assemble_game_edits
+        base_drafts, reviewed = assemble_game_edits(base_drafts, video, plan)
+        if not events:
+            events = reviewed
+        if not base_drafts:
+            return [], [], events, coverage
     if min_sec and duration is not None:
         base_drafts = _ensure_long_coverage(base_drafts, duration, min_sec)
     variants = []
@@ -1497,18 +1822,39 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
             framed = None  # on-demand versions are framed and packaged when the user asks (produce_variant)
             if now:
                 with llm_usage.timed('framing'):
-                    value, framed = _apply_framing(project_id, value, strategy_id, video, burned, framing_cache, use_html)
+                    # Rank skips the HTML overlay only. The picture uses the same 9:16
+                    # window as the selected template, not the classic 4:3 interview window.
+                    value, framed = _apply_framing(
+                        project_id, value, strategy_id, video, burned, framing_cache,
+                        use_html or rank_fallback,
+                    )
             planned.append((strategy_id, value, trimmed, framed, now, use_html, rank_fallback, source_id))
     with llm_usage.timed('packaging'):
         _prefetch_packaging(project_id, [(strategy_id, value) for strategy_id, value, _, _, now, _, _, _source in planned if now], burned, packaging_cache)
     with llm_usage.timed('post_copy'):
         posts = _posts_for(project_id, [(strategy_id, value) for strategy_id, value, _, _, now, _, _, _source in planned if now], packaging_cache)
     for strategy_id, value, trimmed, framed, now, use_html, rank_fallback, source_id in planned:
+        src_lang = _draft_source_language(value, packaging_cache)
+        burned_lang = packaging_cache.get('burned_language')
         if now:
             value = _apply_packaging(project_id, value, strategy_id, burned, packaging_cache)
-            value = _audience_title(value, strategy_id, posts.get((_content_key(value), strategy_id)))
+            value = _audience_title(
+                value, strategy_id, posts.get((_content_key(value), strategy_id)),
+                source_lang=src_lang, burned_language=burned_lang,
+            )
         layout = 'crop' if use_html and framed != 'full_frame_captions' else (value.get('layout') if framed else None)
-        draft = _apply_strategy(value, strategy_id, burned_subtitles=burned, layout=layout, output_captions=_snapshotted_captions(generation))
+        # Rank skips the overlay. Only the interview window is put back on the 9:16 crop.
+        # Blur stays blur. Burned-in captions stay on the classic fallback. A classic
+        # import never sets rank_fallback, so an explicit interview window stays.
+        if rank_fallback and framed != 'full_frame_captions' and layout == 'window':
+            # When speaker detection ran and confirmed no face track (full_frame), keep full width on
+            # a blurred 9:16 backdrop instead of blindly center-cropping off subjects/slides.
+            layout = 'blur' if framed == 'full_frame' else 'crop'
+        draft = _apply_strategy(
+            value, strategy_id, burned_subtitles=burned, layout=layout,
+            output_captions=_snapshotted_captions(generation),
+            source_lang=src_lang, burned_language=burned_lang,
+        )
         derived_drafts.append(draft.model_dump())
         variants.append({
             'id': uuid.uuid4().hex, 'draft_id': draft.id, 'draft_revision': draft.revision,
@@ -1524,7 +1870,7 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
     _queue_best_first(variants)
     if not variants:
         raise UserFacingError(sentence('no_complete_version'))
-    return derived_drafts, variants, events
+    return derived_drafts, variants, events, coverage
 
 
 
@@ -1633,7 +1979,7 @@ def template_export_kwargs(variant) -> dict:
         }
     if variant.get('html_fallback'):
         kwargs = {'html_fallback': variant['html_fallback']}
-        if variant.get('requested_template') in HTML_TEMPLATE_IDS:
+        if template_registry.is_html_template(variant.get('requested_template')):
             kwargs['requested_template'] = variant['requested_template']
         return kwargs
     return {}
@@ -1929,11 +2275,29 @@ def _produce_on_demand(project_id, variant_id):
         video = source(project_id)
         burned = _source_has_burned_subtitles(project_id, video)
         strategy_id = variant['strategy_id']
-        value, framed = _apply_framing(project_id, raw, strategy_id, video, burned, {})
-        value = _apply_packaging(project_id, value, strategy_id, burned, {})
-        posts = _posts_for(project_id, [(strategy_id, value)], {})
-        value = _audience_title(value, strategy_id, posts.get((_content_key(value), strategy_id)))
-        draft = _apply_strategy(value, strategy_id, burned_subtitles=burned, layout=value.get('layout') if framed else None, output_captions=_snapshotted_captions(state.get('generation'))).model_dump()
+        from backend.services.platform_strategy import platform_strategy
+        from backend.services.studio.template_choice import selected_template
+        chosen = selected_template(state.get('generation'))
+        portrait_crop = bool(chosen) and platform_strategy(strategy_id).aspect == 'portrait'
+        value, framed = _apply_framing(project_id, raw, strategy_id, video, burned, {}, portrait_crop)
+        packaging_cache = {}
+        _prefetch_packaging(project_id, [(strategy_id, value)], burned, packaging_cache)
+        value = _apply_packaging(project_id, value, strategy_id, burned, packaging_cache)
+        posts = _posts_for(project_id, [(strategy_id, value)], packaging_cache)
+        src_lang = _draft_source_language(value, packaging_cache)
+        burned_lang = packaging_cache.get('burned_language')
+        value = _audience_title(
+            value, strategy_id, posts.get((_content_key(value), strategy_id)),
+            source_lang=src_lang, burned_language=burned_lang,
+        )
+        layout = value.get('layout') if framed else None
+        if portrait_crop and framed != 'full_frame_captions' and layout == 'window':
+            layout = 'blur' if framed == 'full_frame' else 'crop'
+        draft = _apply_strategy(
+            value, strategy_id, burned_subtitles=burned, layout=layout,
+            output_captions=_snapshotted_captions(state.get('generation')),
+            source_lang=src_lang, burned_language=burned_lang,
+        ).model_dump()
 
         def ready(data):
             for index, item in enumerate(data['drafts']):
@@ -1994,6 +2358,92 @@ def _variant_attempt(data, retry, variant):
     variant['redone_by_attempt'] = receipt['attempt_id']  # this round is judged on what it redid
     data['generation']['attempt_id'] = receipt['attempt_id']
     return receipt
+
+
+def resumable_failed_variants(state) -> list[dict]:
+    """Return failed variants eligible for render-only resume (preserving completed outputs and skipping LLM)."""
+    if not isinstance(state, dict):
+        return []
+    generation = state.get('generation') or {}
+    analysis = state.get('analysis') or {}
+    if not generation.get('auto_start'):
+        return []
+    if generation.get('status') not in ('failed', 'partial'):
+        return []
+    if analysis.get('status') == 'running':
+        return []
+    variants = [item for item in (state.get('output_variants') or []) if isinstance(item, dict)]
+    if not variants:
+        return []
+    if any(item.get('status') in ('queued', 'running', 'preparing') for item in variants):
+        return []
+    render_interrupted = (
+        generation.get('status') == 'partial'
+        or analysis.get('phase') == 'rendering'
+        or any(item.get('status') == 'completed' for item in variants)
+    )
+    if not render_interrupted:
+        return []
+    draft_ids = {d.get('id') for d in (state.get('drafts') or []) if isinstance(d, dict) and d.get('id')}
+    failed = [item for item in variants if item.get('status') == 'failed' and item.get('draft_id') in draft_ids]
+    return failed
+
+
+def retry_failed_variants(project_id, retry=None):
+    """Resume all failed output variants in one aggregate generation attempt without re-running LLM or completed renders."""
+    state = store.recover(project_id)
+    if retry is not None:
+        again = attempts.by_key(state, retry.get('key'))
+        if again:
+            return again.get('run_id'), [item for item in state.get('output_variants', []) if item.get('redone_by_attempt') == again.get('attempt_id')]
+    candidates = resumable_failed_variants(state)
+    if not candidates:
+        raise UserFacingError('没有可继续渲染的未完成版本')
+    candidate_ids = [item['id'] for item in candidates]
+
+    def update(data):
+        draft_ids = {d.get('id') for d in (data.get('drafts') or []) if isinstance(d, dict) and d.get('id')}
+        targets = [item for item in data.get('output_variants', []) if item.get('id') in candidate_ids and item.get('status') == 'failed' and item.get('draft_id') in draft_ids]
+        if not targets:
+            raise UserFacingError('没有可继续渲染的未完成版本')
+        receipt = _variant_attempt(data, retry, targets[0])
+        for extra in targets[1:]:
+            attempts.inherit_plan(receipt, data, extra)
+            extra['redone_by_attempt'] = receipt['attempt_id']
+        to_prepare = []
+        has_queued = False
+        for item in targets:
+            if item.get('needs_prepare'):
+                prep_id = _start_preparing(data, item)
+                to_prepare.append((item['id'], prep_id))
+            else:
+                item.update(status='queued', render_attempt_id=uuid.uuid4().hex)
+                item.pop('render_dispatch_claimed', None)
+                item.pop('render_dispatch_instance', None)
+                item.pop('render_job_id', None)
+                item.pop('error', None)
+                item.pop('error_code', None)
+                has_queued = True
+        data['generation'].update(status='rendering', attempt_id=receipt['attempt_id'])
+        data['analysis'] = {
+            **store.attempt_identity(data.get('analysis'), data.get('generation')),
+            **_carried_progress(data.get('analysis')),
+            'status': 'running',
+            'phase': 'rendering',
+            'run_id': receipt['run_id'],
+            'message': '正在继续渲染未完成的成片',
+            'instance': store.INSTANCE,
+            'created_at': store.now(),
+        }
+        return receipt['run_id'], to_prepare, has_queued
+
+    run_id, to_prepare, has_queued = store.change(project_id, update)
+    for variant_id, prep_id in to_prepare:
+        _submit_on_demand(project_id, variant_id, prep_id)
+    if has_queued:
+        _dispatch_pending_variants(project_id)
+    latest = store.read(project_id)
+    return run_id, [item for item in latest.get('output_variants', []) if item.get('id') in candidate_ids]
 
 
 def retry_variant(project_id, variant_id, retry=None):
@@ -2082,6 +2532,20 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
             parent = _retry_parent(previous, retry.get('parent_attempt_id'))
         if (previous.get('analysis') or {}).get('status') == 'running':
             raise UserFacingError('当前任务正在运行，请稍后再试')
+        if retry and retry.get('scope') == 'project':
+            analysis = previous.get('analysis') or {}
+            generation = previous.get('generation') or {}
+            plan = previous.get('plan') or {}
+            if (analysis or generation) and analysis.get('status') != 'failed' and generation.get('status') not in ('failed', 'partial'):
+                raise store.ConflictError('只有失败或部分完成的制作可以重试')
+            if (not options.auto_start and not generation.get('auto_start')
+                    and analysis.get('phase') == 'production' and plan.get('confirmed_at')
+                    and plan.get('selected_goals') and plan.get('confirmed_preferences')
+                    and plan.get('confirmed_analysis') in ('subtitle', 'visual')):
+                restore_source = (url, browser, options) if url else None
+                if not restore_source:
+                    _check_production_route(project_id, plan['confirmed_analysis'], plan['selected_goals'])
+                return _dispatch_confirmed_plan(project_id, deepcopy(previous), previous, retry, parent, restore_source)
         state = deepcopy(previous)
         state.setdefault('schema_version', 2)
         from backend.services.output_captions import load_settings as load_output_captions
@@ -2103,9 +2567,12 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
             'created_at': store.now(),
         }
         state.setdefault('output_variants', [])
+        if getattr(options, 'replay_source', None) == 'obs':
+            state['material_origin'] = 'obs'
         from backend.services.studio.failure_identity import SCREENING_KEY, frozen, phase_identity
         screening = phase_identity('screening')
-        state['analysis'] = {**screening, **({SCREENING_KEY: frozen(screening)} if screening else {}), 'status':'running', 'phase':'screening', 'run_id':uuid.uuid4().hex, 'message':'准备素材' if url else '快速判断适合的制作类型', 'instance':store.INSTANCE, 'created_at':store.now(), **({'fresh': True} if (retry or {}).get('fresh') else {})}
+        preparing_media = bool(url or getattr(options, 'replay_source', None) in ('twitch_archive', 'obs'))
+        state['analysis'] = {**screening, **({SCREENING_KEY: frozen(screening)} if screening else {}), 'status':'running', 'phase':'screening', 'run_id':uuid.uuid4().hex, 'message':'准备素材' if preparing_media else '快速判断适合的制作类型', 'instance':store.INSTANCE, 'created_at':store.now(), **({'fresh': True} if (retry or {}).get('fresh') else {})}
         state['generation'].update(store.attempt_identity(state['analysis']), **({SCREENING_KEY: frozen(screening)} if screening else {}))
         # #419: automatic output is one generation attempt from this run; a manual retry opens the production
         # attempt now (bound at confirmation) so its retry_of survives the screening step.
@@ -2153,6 +2620,90 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
         return state['analysis']['run_id']
 
 
+def _pending_twitch_replay(project_id):
+    """Return pending Twitch replay download config when raw media has not landed yet."""
+    try:
+        source(project_id)
+        return None
+    except FileNotFoundError:
+        pass
+    from backend.core.database import SessionLocal
+    from backend.models.project import Project
+    with SessionLocal() as db:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        cfg = (project.processing_config or {}) if project else {}
+        replay = cfg.get('twitch_replay')
+        return replay if isinstance(replay, dict) and replay.get('video_id') else None
+
+
+def _download_twitch_replay(project_id, twitch_replay, import_options=None):
+    """Download and verify a selected Twitch VOD asynchronously with live progress and cancellation."""
+    from backend.core import project_cancellation
+    from backend.core.database import SessionLocal
+    from backend.models.project import Project
+    from backend.services import twitch_replay_media
+    from backend.utils.thumbnail_generator import generate_project_thumbnail
+
+    folder = store.directory(project_id) / 'raw'
+    folder.mkdir(parents=True, exist_ok=True)
+    progress = download_progress_hook(project_id)
+    store.change(project_id, lambda data: data['analysis'].update(message='正在下载 Twitch 回放'))
+    try:
+        video = twitch_replay_media.download_for_project(
+            twitch_replay['video_id'],
+            twitch_replay.get('duration'),
+            folder,
+            progress_hook=progress,
+            checkpoint=lambda: project_cancellation.checkpoint(project_id),
+        )
+    except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped):
+        raise
+    except Exception:
+        raise UserFacingError('暂时无法下载所选 Twitch 回放。请稍后重试，或从 Twitch 后台下载录像后手动导入。') from None
+    _classify_landed_source(video, import_options)
+    with SessionLocal() as db:
+        p = db.query(Project).filter(Project.id == project_id).first()
+        if not p:
+            raise FileNotFoundError('项目已删除')
+        try:
+            thumbnail = generate_project_thumbnail(project_id, video)
+        except Exception:  # noqa: BLE001
+            logger.warning('Project thumbnail generation failed', exc_info=True)
+            thumbnail = None
+        p.video_path = str(video)
+        p.thumbnail = thumbnail
+        db.commit()
+
+
+def _pending_obs_replay(project_id):
+    """Return pending manual OBS replay config when raw media has not been staged yet."""
+    try:
+        source(project_id)
+        return None
+    except FileNotFoundError:
+        pass
+    from backend.core.database import SessionLocal
+    from backend.models.project import Project
+    with SessionLocal() as db:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        cfg = (project.processing_config or {}) if project else {}
+        replay = cfg.get('obs_manual_replay')
+        return replay if isinstance(replay, dict) and replay.get('capture_id') else None
+
+
+def _prepare_obs_replay(project_id, obs_replay):
+    """Stage, verify, and privacy-trim a manually selected OBS replay asynchronously."""
+    from backend.core import project_cancellation
+    from backend.services.obs import worker as obs_worker
+
+    store.change(project_id, lambda data: data['analysis'].update(message='正在准备 OBS 录像'))
+    obs_worker.prepare_manual_recording(
+        project_id,
+        obs_replay,
+        checkpoint=lambda: project_cancellation.checkpoint(project_id),
+    )
+
+
 @_tracked('screening')
 def _inspect(project_id, options, url, browser):
     started = monotonic()
@@ -2162,6 +2713,12 @@ def _inspect(project_id, options, url, browser):
         if url:
             with llm_usage.timed('download'):
                 download(project_id, url, browser, options)
+        elif (twitch_replay := _pending_twitch_replay(project_id)):
+            with llm_usage.timed('download'):
+                _download_twitch_replay(project_id, twitch_replay, options)
+        elif (obs_replay := _pending_obs_replay(project_id)):
+            with llm_usage.timed('download'):
+                _prepare_obs_replay(project_id, obs_replay)
         store.change(project_id, lambda data:(data['analysis'].pop('percent', None), data['analysis'].update(message='快速判断适合的制作类型')))
         plan = recommend(source(project_id), options)
         try:
@@ -2189,6 +2746,9 @@ def _inspect(project_id, options, url, browser):
         def awaiting_confirmation(data):
             from backend.services.studio.failure_identity import SCREENING_KEY, screening_identity
             screening = screening_identity(data.get('analysis'))
+            layouts = _remake_layouts(data)
+            if layouts:
+                plan['remake_layouts'] = layouts
             data.update(plan=plan, analysis={**screening, **({SCREENING_KEY: screening} if screening else {}), 'status':'awaiting_confirmation', 'created_at':store.now(), 'duration_ms':round((monotonic() - started) * 1000)})
             if data.get('generation'):
                 data['generation']['status'] = 'awaiting_confirmation'
@@ -2218,6 +2778,22 @@ def _inspect(project_id, options, url, browser):
             pass
 
 
+def _check_production_route(project_id, route, goals):
+    if route == 'visual' and goals == ['content']:
+        raise UserFacingError('内容切片当前使用字幕分析，请选择字幕模式后确认')
+    if route == 'visual':
+        from backend.services.studio import intelligence
+        if not intelligence.ready():
+            raise UserFacingError('视觉模型不可用，请配置后重新确认；原素材已保留')
+    if route == 'subtitle' or 'content' in goals:
+        # Too short / no audio and no SRT: refuse before production spends any model call (RC156 #10/#11).
+        # The one preflight on the confirmed subtitle route (#418 rewrite): source first, then the install
+        # prompt (coded 422, waiting codes kept as is), before production spends any model call.
+        from backend.services.studio import preflight
+        video = source(project_id)
+        preflight.check(preflight.ResolvedInputs(video, video.parent / 'input.srt', entry='studio', route='subtitle'))
+
+
 def confirm_project(project_id, body):
     from backend.services.studio import readiness
     readiness.ensure_analysis_usable()
@@ -2227,19 +2803,7 @@ def confirm_project(project_id, body):
         if plan.get('id') != body.plan_id or (state.get('analysis') or {}).get('status') != 'awaiting_confirmation':
             raise store.ConflictError('方案已变化或任务已开始，请刷新后确认')
         route = body.analysis_mode or plan.get('recommended_analysis', 'subtitle')
-        if route == 'visual' and body.goals == ['content']:
-            raise UserFacingError('内容切片当前使用字幕分析，请选择字幕模式后确认')
-        if route == 'visual':
-            from backend.services.studio import intelligence
-            if not intelligence.ready():
-                raise UserFacingError('视觉模型不可用，请配置后重新确认；原素材已保留')
-        if route == 'subtitle' or 'content' in body.goals:
-            # Too short / no audio and no SRT: refuse before production spends any model call (RC156 #10/#11).
-            # The one preflight on the confirmed subtitle route (#418 rewrite): source first, then the install
-            # prompt (coded 422, waiting codes kept as is), before production spends any model call.
-            from backend.services.studio import preflight
-            video = source(project_id)
-            preflight.check(preflight.ResolvedInputs(video, video.parent / 'input.srt', entry='studio', route='subtitle'))
+        _check_production_route(project_id, route, body.goals)
         previous = deepcopy(state)
         plan['confirmed_analysis'] = route
         plan['selected_goals'] = body.goals
@@ -2255,38 +2819,92 @@ def confirm_project(project_id, body):
             for goal in body.goals
         }
         plan['confirmed_preferences'] = plan['goal_preferences'][body.goals[0]].copy()
-        from backend.services.studio.failure_identity import phase_identity
-        state['analysis'] = {**phase_identity('production', plan, body.goals), 'status':'running', 'phase':'production', 'run_id':uuid.uuid4().hex, 'message':'开始制作所选内容', 'instance':store.INSTANCE, 'created_at':store.now()}
-        # #419: the production attempt is the backend's. A retry command left an unbound one: bind it, else open one.
-        pending = attempts.current(state)
-        if pending and pending['kind'] == 'production' and not pending.get('run_id'):
-            attempts.bind_run(pending, state['analysis']['run_id'])
-        else:
-            pending = attempts.open_attempt(state, 'production', run_id=state['analysis']['run_id'], now=store.now())
-        attempts.bind_plan(pending, plan)  # the confirmed plan is this attempt's own
-        store.write(project_id, state)
-        try:
-            executor.submit(_produce_selected, project_id, plan, _io_receipt=('analysis', state['analysis']['run_id'], 'production'))
-        except Exception as error:
-            store.remember_submission_rejection(project_id, ('analysis', state['analysis']['run_id'], 'production'), error_code=studio_error_code(error))
-            logger.warning('Studio production dispatch failed: %s', type(error).__name__)
-            capture_studio_exception(error, 'dispatch')
-            # No worker accepted this confirmation. Preserve the exact plan and
-            # staging state so an explicit retry can use the same plan ID.
-            store.write(project_id, previous, restore=True)  # rollback is not a transition
-            raise UserFacingError('制作任务未能启动，请重试确认；原素材与已有成片已保留') from None
+        return _dispatch_confirmed_plan(project_id, state, previous)
 
-        return state['analysis']['run_id']
+
+def _dispatch_confirmed_plan(project_id, state, previous, retry=None, parent=None, restore_source=None):
+    plan = state['plan']
+    from backend.services.studio.failure_identity import phase_identity
+    state['analysis'] = {**phase_identity('production', plan, plan['selected_goals']), 'status':'running', 'phase':'production', 'run_id':uuid.uuid4().hex, 'message':'开始制作所选内容', 'instance':store.INSTANCE, 'created_at':store.now()}
+    if isinstance(state.get('generation'), dict) and not state['generation'].get('auto_start') and state['generation'].get('status') == 'awaiting_confirmation':
+        state['generation']['status'] = 'production'
+    # #419: the production attempt is the backend's. A retry command left an unbound one: bind it, else open one.
+    pending = attempts.current(state)
+    if retry:
+        pending = attempts.open_attempt(state, 'production', trigger='retry', parent=parent,
+                                        run_id=state['analysis']['run_id'], key=retry['key'], now=store.now())
+    elif pending and pending['kind'] == 'production' and not pending.get('run_id'):
+        attempts.bind_run(pending, state['analysis']['run_id'])
+    else:
+        pending = attempts.open_attempt(state, 'production', run_id=state['analysis']['run_id'], now=store.now())
+    attempts.bind_plan(pending, plan)  # the confirmed plan is this attempt's own
+    store.write(project_id, state)
+    try:
+        kwargs = {'restore_source': restore_source} if restore_source else {}
+        executor.submit(_produce_selected, project_id, plan, **kwargs, _io_receipt=('analysis', state['analysis']['run_id'], 'production'))
+    except Exception as error:
+        store.remember_submission_rejection(project_id, ('analysis', state['analysis']['run_id'], 'production'), error_code=studio_error_code(error))
+        logger.warning('Studio production dispatch failed: %s', type(error).__name__)
+        capture_studio_exception(error, 'dispatch')
+        # No worker accepted this confirmation. Preserve the exact plan and
+        # staging state so an explicit retry can use the same plan ID.
+        store.write(project_id, previous, restore=True)  # rollback is not a transition
+        raise UserFacingError('制作任务未能启动，请重试确认；原素材与已有成片已保留') from None
+
+    return state['analysis']['run_id']
+
+
+def _untracked_subtitle_crop(draft):
+    return (draft.get('origin') in ('subtitle-highlight', 'subtitle-content') and draft.get('aspect') == 'portrait'
+            and draft.get('layout') == 'crop' and not any(
+                scene.get('crop_track') or scene.get('crop_x') is not None for scene in draft.get('scenes', [])))
+
+
+def _remake_layouts(data):
+    """Freeze the prior manual output's composition for each matching type and aspect."""
+    rounds = {draft_id: n for n, receipt in enumerate(data.get('attempts') or [])
+              if receipt.get('kind') == 'production' for draft_id in receipt.get('draft_ids') or []}
+    choices, priorities = {}, {}
+    for draft in data.get('drafts') or []:
+        if rounds and draft['id'] not in rounds:
+            continue
+        layout = draft.get('layout')
+        if layout not in ('fit', 'crop', 'blur', 'window'):
+            continue
+        edited = (draft.get('revision') or 1) > 1
+        if not edited and _untracked_subtitle_crop(draft):
+            continue
+        key = f"{draft.get('origin')}:{draft.get('aspect')}"
+        # Older releases may already have produced a later, untouched center crop.
+        # Prefer the most recent edited round, then the latest generated round.
+        priority = (edited, rounds.get(draft['id'], 0))
+        if key not in priorities or priority > priorities[key]:
+            priorities[key], choices[key] = priority, set()
+        if priority == priorities[key]:
+            choices[key].add(layout)
+    # Conflicting clip-specific edits cannot establish a project-wide default.
+    return {key: next(iter(layouts)) for key, layouts in choices.items() if len(layouts) == 1}
 
 
 def _add_confirmed_drafts(data, drafts):
-    rows = [{**d, 'updated_at': store.now()} for d in drafts]
+    from backend.services.studio.template_choice import manual_draft_template
+    choice = manual_draft_template(data)
+    rows = [{**d, 'html_template': choice, 'updated_at': store.now()} for d in drafts]
+    layouts = (data.get('plan') or {}).get('remake_layouts') or {}
+    for row in rows:
+        layout = layouts.get(f"{row.get('origin')}:{row.get('aspect')}")
+        if layout:
+            row['layout'] = layout
+        elif _untracked_subtitle_crop(row) or (row.get('aspect') == 'portrait' and row.get('layout') == 'fit'):
+            # Timing from subtitles carries no evidence about where the speaker is on screen,
+            # and portrait drafts should fill 9:16 with a blurred backdrop rather than black bars.
+            row['layout'] = 'blur'
     attempts.own_drafts(data, rows)  # owned by this confirmation's attempt
     data['drafts'].extend(rows)
 
 
 @_tracked('production')
-def _produce_selected(project_id, plan):
+def _produce_selected(project_id, plan, *, restore_source=None):
     from backend.core.job_budget import suspend_clip_job_budget
     from backend.services.studio import intelligence
     started = monotonic()
@@ -2306,12 +2924,41 @@ def _produce_selected(project_id, plan):
         store.change(project_id, lambda data:data['analysis'].update(message=message))
     try:
         mark_project(project_id, 'processing', awaiting_confirmation=False, import_staging=False, creative=plan['confirmed_preferences'])
+        if restore_source:
+            with llm_usage.timed('download'):
+                download(project_id, *restore_source)
+            _check_production_route(project_id, plan['confirmed_analysis'], plan['selected_goals'])
         video = source(project_id)
         instruction = plan.get('overrides', {}).get('instruction', '')
         for goal in plan['selected_goals']:
             try:
                 prefs = Preferences.model_validate(plan.get('goal_preferences', {}).get(goal) or {**plan['confirmed_preferences'], 'goal':goal})
                 stage('制作' + labels[goal])
+                if (goal == 'highlight' and plan.get('confirmed_analysis') == 'subtitle'
+                        and (plan.get('local_evidence') or {}).get('commentary')):
+                    from backend.services.studio.game_highlights import subtitle_drafts
+                    from backend.services.studio.planning import VISUAL_MAX_SOURCE_SEC
+                    can_frame_review = (
+                        (plan.get('analysis_preferences') or {}).get('analysis_mode') == 'auto'
+                        and not plan.get('degrade_reason')
+                        and (plan.get('source_duration') or 0) <= VISUAL_MAX_SOURCE_SEC
+                    )
+                    drafts = subtitle_drafts(video, prefs, plan['source_duration'], instruction, auto_frame_review=can_frame_review)
+                    reviewed_events = []
+                    if (plan.get('content_type') == 'gameplay' and drafts
+                            and all(d.get('origin') == 'subtitle-highlight' and len(d.get('scenes') or []) == 1 for d in drafts)):
+                        from backend.services.studio.game_edits import assemble_game_edits
+                        assembled, reviewed_events = assemble_game_edits(drafts, video, {**plan, 'preferences': prefs.model_dump()})
+                        if assembled:
+                            drafts = assembled
+                    def _store_commentary(data, drafts=drafts, reviewed_events=reviewed_events):
+                        if reviewed_events:
+                            data['events'] = reviewed_events
+                        _add_confirmed_drafts(data, drafts)
+                    store.change(project_id, _store_commentary)
+                    result_count += len(drafts)
+                    succeeded_goals.append(goal)
+                    continue
                 if goal == 'content' or plan.get('confirmed_analysis', 'subtitle') == 'subtitle':
                     if subtitle_error is not None:
                         raise subtitle_error
@@ -2321,6 +2968,21 @@ def _produce_selected(project_id, plan):
                         except Exception as error:
                             subtitle_error = error
                             raise
+                    if goal == 'content':
+                        drafts = []
+                        if subtitle_clips:
+                            source_duration = float(intelligence._probe(video).get('duration') or 0)
+                            drafts = _drafts_from_content_clips(
+                                project_id,
+                                subtitle_clips,
+                                prefs,
+                                source_duration,
+                                window=(plan.get('overrides') or {}).get('source_window'),
+                                origin='subtitle-content',
+                                include_score=False,
+                            )
+                            if drafts:
+                                store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
                     if goal == 'highlight':
                         from backend.services.studio.subtitle_highlights import make_highlights
                         drafts = make_highlights(subtitle_clips, prefs, intelligence._probe(video).get('duration'))
@@ -2330,7 +2992,7 @@ def _produce_selected(project_id, plan):
                         drafts = make_promos(project_id, subtitle_clips, prefs, intelligence._probe(video).get('duration'), instruction)
                         store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
                     mark_project(project_id, 'processing')
-                    result_count += len(subtitle_clips) if goal == 'content' else len(drafts)
+                    result_count += len(drafts) if (goal != 'content' or drafts) else len(subtitle_clips)
                     succeeded_goals.append(goal)
                     continue
                 if plan.get('confirmed_analysis', 'subtitle') != 'visual':
@@ -2341,7 +3003,10 @@ def _produce_selected(project_id, plan):
                     raise visual_error
                 if events is None:
                     try:
-                        events, coverage = analyze(video, prefs, stage, instruction) if instruction else analyze(video, prefs, stage)
+                        if plan.get('content_type') == 'gameplay' and 'highlight' in plan['selected_goals']:
+                            events, coverage = analyze(video, prefs, stage, instruction, gameplay=True)
+                        else:
+                            events, coverage = analyze(video, prefs, stage, instruction) if instruction else analyze(video, prefs, stage)
                     except Exception as error:
                         # Both visual goals share one attempt, including its failure.
                         # A second paid scan requires a new explicit user confirmation.
@@ -2349,6 +3014,12 @@ def _produce_selected(project_id, plan):
                         raise
                     store.change(project_id, lambda data:data.update(events=[e.model_dump() for e in events]))
                 drafts = make_drafts(events, prefs, instruction, source_duration=intelligence._probe(video).get('duration'))
+                if (goal == 'highlight' and plan.get('content_type') == 'gameplay' and drafts
+                        and all(d.get('origin') == 'visual-highlight' and len(d.get('scenes') or []) == 1 for d in drafts)):
+                    from backend.services.studio.game_edits import assemble_game_edits
+                    assembled, _ = assemble_game_edits(drafts, video, {**plan, 'preferences': prefs.model_dump()})
+                    if assembled:
+                        drafts = assembled
                 if (video.parent / 'input.srt').exists():
                     for draft in drafts:
                         draft['subtitles'] = True

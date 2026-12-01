@@ -9,7 +9,7 @@ import shutil
 import logging
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Literal
-from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Body
+from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Body, Query
 from pydantic import BaseModel, ConfigDict, Field, validator
 
 logger = logging.getLogger(__name__)
@@ -51,10 +51,37 @@ def get_ai_models():
     return ai_models.public(ai_models.for_editing())
 
 
+@router.get('/sponsor-promo')
+def get_sponsor_promo(
+    trigger: Optional[Literal['startup', 'settings', 'interval', 'resume']] = None,
+    after: int = 0,
+    wait: float = 0,
+    locale: Optional[str] = None,
+):
+    """Chooser order and service notices. Does not read or write model settings.
+
+    ``wait`` is one bounded read for a revision newer than ``after``. It does not start another fetch.
+    """
+    from backend.core.sponsor_promo_client import get_client
+    client = get_client()
+    if wait > 0:
+        return client.wait_for_change(after, min(wait, 3), locale=locale)
+    return client.view(trigger=trigger or 'settings', locale=locale)
+
+
+class ModelSettingsUpdate(ai_models.ModelSettings):
+    edited_fields: set[str] | None = None
+
+
 @router.put('/ai-models')
-def put_ai_models(body: ai_models.ModelSettings):
+def put_ai_models(body: ModelSettingsUpdate):
     try:
-        return ai_models.save(body)
+        saved = ai_models.save(body, edited_fields=body.edited_fields)
+        from backend.core import quota_precheck
+        quota_precheck.clear_cache()
+        return saved
+    except ai_models.SettingsConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         from backend.core.log_redaction import redact_text
         raise HTTPException(status_code=422, detail=redact_text(str(exc))) from exc
@@ -90,6 +117,80 @@ class OllamaPullRequest(BaseModel):
     """One-click pull for the T3 recommended local models."""
     model: str = Field(min_length=1, max_length=200)
     base_url: str = Field(default='http://127.0.0.1:11434/v1', max_length=500)
+
+
+_OLLAMA_EMBED_RE = ('embed', 'bge-', 'rerank', 'nomic-')
+_OLLAMA_PREFERRED_PREFIXES = ('qwen3.5', 'qwen3', 'qwen2.5', 'gemma4', 'gemma3', 'deepseek', 'llama3')
+
+
+def _pick_recommended_ollama_model(models: list[str], *, low_spec: bool = False) -> Optional[str]:
+    from backend.core.hardware_profile import ollama_model_fits_low_spec
+
+    chat_models = [m for m in models if not any(tok in m.lower() for tok in _OLLAMA_EMBED_RE)]
+    if low_spec:
+        chat_models = [m for m in chat_models if ollama_model_fits_low_spec(m)]
+    if not chat_models:
+        return None
+    for prefix in _OLLAMA_PREFERRED_PREFIXES:
+        for m in chat_models:
+            if m.lower().startswith(prefix):
+                return m
+    return chat_models[0]
+
+
+@router.get('/ollama/detect')
+def ollama_detect_local(base_url: str = Query(default='http://127.0.0.1:11434/v1', max_length=500)):
+    """Fast local-only probe (800ms) for a running Ollama daemon and its installed models."""
+    from urllib.parse import urlparse
+    import httpx
+    from backend.core import hardware_profile
+    from backend.core.llm_providers import is_local_url
+
+    hw = hardware_profile.detect()
+    raw_base = (base_url or '').strip() or 'http://127.0.0.1:11434/v1'
+    if not is_local_url(raw_base):
+        raise HTTPException(status_code=400, detail='Ollama detect only allowed for local addresses')
+    parsed = urlparse(raw_base if '://' in raw_base else 'http://' + raw_base)
+    host = parsed.hostname or '127.0.0.1'
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    root = f"{parsed.scheme or 'http'}://{host}:{port}"
+    if raw_base.rstrip('/').endswith('/v1'):
+        root = raw_base.rstrip('/')[:-3].rstrip('/') or root
+    normalized_v1 = root.rstrip('/') + '/v1'
+    try:
+        with httpx.Client(timeout=0.8, trust_env=False) as client:
+            resp = client.get(root.rstrip('/') + '/api/tags')
+            if resp.status_code != 200:
+                return {
+                    'available': False,
+                    'base_url': normalized_v1,
+                    'models': [],
+                    'recommended_model': None,
+                    'low_spec': hw['low_spec'],
+                    'ram_tier': hw['ram_tier'],
+                }
+            data = resp.json() if resp.content else {}
+    except Exception:  # noqa: BLE001 - local daemon not running is normal
+        return {
+            'available': False,
+            'base_url': normalized_v1,
+            'models': [],
+            'recommended_model': None,
+            'low_spec': hw['low_spec'],
+            'ram_tier': hw['ram_tier'],
+        }
+    names: list[str] = []
+    for item in (data.get('models') if isinstance(data, dict) else []) or []:
+        if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip():
+            names.append(item['name'].strip())
+    return {
+        'available': True,
+        'base_url': normalized_v1,
+        'models': names,
+        'recommended_model': _pick_recommended_ollama_model(names, low_spec=hw['low_spec']),
+        'low_spec': hw['low_spec'],
+        'ram_tier': hw['ram_tier'],
+    }
 
 
 @router.post('/ollama/pull')
@@ -207,22 +308,41 @@ def test_connection_assignment(body: ConnectionTestRequest):
                 probe_kind=probe,
                 language=body.language,
             )
+        if result.ok:
+            from backend.core import quota_precheck
+            quota_precheck.clear_cache()
         if (body.vision or body.purpose == 'vision') and body.purpose in ('analysis', 'vision') and result.ok:
             from backend.services.studio.vision_settings import test, VisionSettingsInput
-            from backend.core.connection_test_codes import vision_error_code
+            from backend.core.connection_test_codes import safe_http_status, vision_error_code
+            from backend.core.failure_codes import UserFacingError
+            from backend.services.studio.intelligence import VisionRequestError
+            from backend.services.provider_validation import VISION_BLOCK_MESSAGE
             endpoint = ai_models.chat_endpoint(connection, body.model)
             from backend.services.studio.failure_identity import connection_identity
             from backend.services.studio.vision_settings import testing_identity
             # the tested connection's own identity, never inferred from its hostname.
-            with testing_identity(connection_identity(connection, body.model)):
-                vision = test(VisionSettingsInput(mode='custom', **endpoint))
-            if not (vision.get('success') or vision.get('ok')):
-                from backend.core.upstream_errors import hint_key_for
+            vision = None
+            vision_status = None
+            try:
+                with testing_identity(connection_identity(connection, body.model)):
+                    vision = test(VisionSettingsInput(mode='custom', **endpoint))
+            except VisionRequestError as exc:
+                vision_status = exc.http_status
+                if (
+                    exc.http_status in (401, 402, 403, 429)
+                    or (exc.http_status is not None and 500 <= exc.http_status <= 599)
+                    or exc.code in ('timeout', 'connection')
+                ):
+                    raise
+            except (UserFacingError, ValueError):
+                vision = {'ok': False}
+            if not (isinstance(vision, dict) and (vision.get('success') or vision.get('ok'))):
                 payload = result.as_api()
                 payload.update(
                     success=False, ok=False, result='failed',
-                    error_type='unknown', hint_key=hint_key_for('unknown'),
-                    error_code=vision_error_code(vision), http_status=None, config_source=source,
+                    error_type='vision_unsupported', hint_key=VISION_BLOCK_MESSAGE,
+                    error_code=vision_error_code(vision),
+                    http_status=safe_http_status(vision_status), config_source=source,
                 )
                 return payload
         return {**result.as_api(), 'config_source': source}
@@ -284,6 +404,9 @@ class ApiKeys(BaseModel):
     infistar: str = Field(default="", description="Infistar 无限星河 API密钥")
     api88: str = Field(default="", description="88API API密钥")
     apimart: str = Field(default="", description="APIMart API密钥")
+    cometapi: str = Field(default="", description="CometAPI API密钥")
+    novita: str = Field(default="", description="Novita AI API密钥")
+    poyo: str = Field(default="", description="PoYo AI API密钥")
     seed: str = Field(default="", description="火山方舟 Seed / 豆包 API密钥")
     jimeng_access: str = Field(default="", description="即梦AI访问密钥")
     jimeng_secret: str = Field(default="", description="即梦AI秘密密钥")
@@ -540,6 +663,9 @@ async def get_settings():
                     infistar="",
                     api88="",
                     apimart="",
+                    cometapi="",
+                    novita="",
+                    poyo="",
                     seed="",
                     jimeng_access="",  # 默认值
                     jimeng_secret=""   # 默认值
@@ -977,6 +1103,9 @@ def _saved_provider_api_key(settings: DesktopSettings, provider: str) -> str:
         "infistar": keys.infistar,
         "api88": keys.api88,
         "apimart": keys.apimart,
+        "cometapi": keys.cometapi,
+        "novita": keys.novita,
+        "poyo": keys.poyo,
         "seed": keys.seed,
     }.get((provider or "").strip().lower(), "") or ""
 
@@ -1184,3 +1313,85 @@ async def get_config_status():
             "status": "error",
             "message": f"获取配置状态失败: {str(e)}"
         }
+
+
+# ---------------------------------------------------------------------------
+# Sign in with ChatGPT (SIWC) desktop subscription OAuth endpoints
+# ---------------------------------------------------------------------------
+
+class SubscriptionStartRequest(BaseModel):
+    connection_id: str = Field(default="chatgpt_subscription", min_length=1, max_length=100)
+
+
+class SubscriptionDisconnectRequest(BaseModel):
+    connection_id: str = Field(default="chatgpt_subscription", min_length=1, max_length=100)
+
+
+def _emit_subscription_auth_event(outcome: str, error_code: str = "") -> None:
+    """Emit privacy-safe subscription auth telemetry (no email, sub, or token)."""
+    try:
+        from backend.services.studio.qa.telemetry import emit
+        props: dict[str, Any] = {
+            "provider": "chatgpt_subscription",
+            "outcome": outcome,
+        }
+        if outcome == "error" and error_code:
+            props["error_code"] = error_code[:64]
+        emit("subscription_auth_finished", props)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@router.get("/subscriptions/chatgpt/status")
+def get_chatgpt_subscription_status(connection_id: str = "chatgpt_subscription"):
+    from backend.services import chatgpt_siwc
+    return chatgpt_siwc.get_status(connection_id)
+
+
+@router.post("/subscriptions/chatgpt/start")
+def start_chatgpt_subscription_sign_in(body: Optional[SubscriptionStartRequest] = None):
+    from backend.services import chatgpt_siwc
+    from backend.services.studio.features import flag_enabled, resolve_features
+    if not flag_enabled(resolve_features(), "chatgpt_subscription_v1"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "disabled",
+                "message": "ChatGPT subscription sign-in is temporarily unavailable.",
+            },
+        )
+    conn_id = (body.connection_id if body else "chatgpt_subscription").strip() or "chatgpt_subscription"
+    try:
+        return chatgpt_siwc.begin_sign_in(conn_id)
+    except chatgpt_siwc.SIWCError as exc:
+        _emit_subscription_auth_event("error", exc.code)
+        status = 503 if exc.code in ("keychain_unavailable", "callback_port_unavailable", "discovery_failed") else 400
+        raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message}) from None
+
+
+@router.get("/subscriptions/chatgpt/status/{attempt_id}")
+def poll_chatgpt_subscription_sign_in(attempt_id: str):
+    from backend.services import chatgpt_siwc
+    result = chatgpt_siwc.poll_sign_in(attempt_id)
+    status = result.get("status")
+    if status == "connected":
+        _emit_subscription_auth_event("success")
+    elif status == "cancelled":
+        _emit_subscription_auth_event("cancelled")
+    elif status in ("error", "expired"):
+        _emit_subscription_auth_event("error", str(result.get("reason") or status))
+    return result
+
+
+@router.post("/subscriptions/chatgpt/cancel/{attempt_id}")
+def cancel_chatgpt_subscription_sign_in(attempt_id: str):
+    from backend.services import chatgpt_siwc
+    _emit_subscription_auth_event("cancelled")
+    return chatgpt_siwc.cancel_sign_in(attempt_id)
+
+
+@router.post("/subscriptions/chatgpt/disconnect")
+def disconnect_chatgpt_subscription(body: Optional[SubscriptionDisconnectRequest] = None):
+    from backend.services import chatgpt_siwc
+    conn_id = (body.connection_id if body else "chatgpt_subscription").strip() or "chatgpt_subscription"
+    return chatgpt_siwc.disconnect(conn_id)

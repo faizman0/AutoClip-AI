@@ -72,6 +72,7 @@ build_frontend
 
 # ---- Tauri build ----
 echo "==> Building Tauri application (this takes a few minutes)"
+clean_shipped_bundles
 cd src-tauri
 # Skip the bundler-driven dmg step (it's flaky on macOS 26); we'll create the dmg ourselves
 cargo tauri build --bundles app
@@ -108,9 +109,10 @@ echo "==> Creating DMG"
 APP_VERSION="$(app_version)"
 DMG_PATH="src-tauri/target/release/bundle/macos/AutoClip Desktop_${APP_VERSION}_aarch64.dmg"
 rm -f "$DMG_PATH"
+# ULMO uses LZMA (native on macOS 10.15+, including all Apple Silicon Macs) and cuts DMG size ~40-50%.
 hdiutil create -volname "AutoClip Desktop" \
     -srcfolder "$APP_PATH" \
-    -ov -format UDZO \
+    -ov -format ULMO \
     "$DMG_PATH"
 echo "OK"
 

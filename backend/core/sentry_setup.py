@@ -6,6 +6,7 @@ Sentry 崩溃上报。DSN 未配置或用户关闭时全程 no-op，不发网络
 """
 from __future__ import annotations
 
+import errno
 import json
 import tempfile
 import threading
@@ -37,6 +38,17 @@ EXPECTED_PROVIDER_UPSTREAM = frozenset({
     "invalid_key", "insufficient_quota", "permission_denied", "model_not_found",
     "bad_endpoint", "rate_limited", "upstream_unavailable", "output_truncated",
 })
+# Studio codes already classified in PostHog; drop when Vision/provider attributed.
+EXPECTED_STUDIO_NOISE_CODES = frozenset({"timeout", "output_truncated"})
+# Tags that mean this failure was already attributed to a provider call.
+_PROVIDER_ATTR_TAG_KEYS = frozenset({
+    "http_status", "upstream_error_type", "provider", "base_url_host",
+})
+# Backend releases at or below this triple are discarded client-side (quota guard).
+_LEGACY_BACKEND_RELEASE_MAX = (1, 5, 6)
+_BACKEND_RELEASE_RE = re.compile(
+    r"^autoclip-backend@(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$"
+)
 # Legacy import task kinds (backend.tasks.import_processing) with the same meaning.
 UNREPORTED_IMPORT_FAILURE_KINDS = {"source-input"}
 PIPELINE_STAGES = {"INGEST", "SUBTITLE", "ANALYZE", "HIGHLIGHT", "EXPORT", "DONE"}
@@ -45,11 +57,14 @@ PIPELINE_STAGES = {"INGEST", "SUBTITLE", "ANALYZE", "HIGHLIGHT", "EXPORT", "DONE
 def studio_error_code(error: Exception) -> str:
     from backend.core.project_cancellation import ServiceRestarted
     if type(error).__name__ == "JobDurationExceeded":
-        return "timeout"
+        return "job_budget"
     if isinstance(error, ServiceRestarted):
         return 'service_restarted'
     if type(error).__name__ == "QuotaExhausted":
         return "provider_error"
+    if type(error).__name__ == "CallPaused":
+        code = getattr(error, "code", None)
+        return code if isinstance(code, str) and code in STUDIO_ERROR_CODES else "provider_error"
     from backend.services.studio.intelligence import VisionRequestError
     from backend.pipeline.failures import PipelineFailure
     if isinstance(error, (VisionRequestError, PipelineFailure)) and error.code in STUDIO_ERROR_CODES:
@@ -101,6 +116,9 @@ def studio_error_code(error: Exception) -> str:
     io_code = _local_io_code(error)
     if io_code:
         return io_code
+    network_code = _transport_code(error)
+    if network_code:
+        return network_code
     return "unexpected"
 
 
@@ -108,20 +126,50 @@ def studio_error_code(error: Exception) -> str:
 # without one of these codes is a different denial (metadata, a directory) and
 # stays unexpected so it is still reported.
 _SHARING_WINERRORS = frozenset({32, 33})
+_DISK_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS})
+_DISK_WINERRORS = frozenset({112, 39})
 
 
 def _local_io_code(error: BaseException) -> str | None:
     """Known local I/O failures that must not be stored as unexpected.
 
     A file another process still holds (WinError 32/33, including when Python
-    raises that as PermissionError) is ``file_locked``. ffmpeg/ffprobe exiting
-    non-zero is ``frame_extract_failed``, the same code the user-visible sentence
-    already uses.
+    raises that as PermissionError) is ``file_locked``. Disk-full / read-only
+    filesystem errors are ``disk``. ffmpeg/ffprobe exiting non-zero is
+    ``frame_extract_failed``, the same code the user-visible sentence already uses.
     """
     if isinstance(error, subprocess.CalledProcessError):
         return "frame_extract_failed"
-    if isinstance(error, OSError) and getattr(error, "winerror", None) in _SHARING_WINERRORS:
-        return "file_locked"
+    if isinstance(error, OSError):
+        winerr = getattr(error, "winerror", None)
+        if winerr in _SHARING_WINERRORS:
+            return "file_locked"
+        if getattr(error, "errno", None) in _DISK_ERRNOS or winerr in _DISK_WINERRORS:
+            return "disk"
+    return None
+
+
+def _transport_code(error: BaseException) -> str | None:
+    """Direct HTTP/network/TLS transport errors raised outside openai.APIError.
+
+    Note: bare Python ``TimeoutError`` intentionally remains ``unexpected`` with
+    ``unexpected_type='TimeoutError'`` per the telemetry contract; typed
+    ``httpx.TimeoutException`` maps to ``timeout``.
+    """
+    import ssl
+    httpx_timeout: list[type[BaseException]] = []
+    httpx_request: list[type[BaseException]] = []
+    for mod_name in ("httpx", "httpx2"):
+        try:
+            mod = __import__(mod_name)
+            httpx_timeout.append(mod.TimeoutException)
+            httpx_request.append(mod.RequestError)
+        except (ImportError, AttributeError):
+            pass
+    if httpx_timeout and isinstance(error, tuple(httpx_timeout)):
+        return "timeout"
+    if isinstance(error, (ConnectionError, ssl.SSLError, *httpx_request)):
+        return "network"
     return None
 
 
@@ -374,6 +422,47 @@ def _is_harmless_proactor_disconnect(event: dict, hint: Optional[dict]) -> bool:
     return True
 
 
+
+def _is_legacy_backend_release(release: object) -> bool:
+    """True for autoclip-backend@1.5.6 and earlier. Unparseable releases are kept."""
+    if not isinstance(release, str):
+        return False
+    match = _BACKEND_RELEASE_RE.match(release.strip())
+    if not match:
+        return False
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return version <= _LEGACY_BACKEND_RELEASE_MAX
+
+
+def _exception_type_name(event: dict, hint: Optional[dict]) -> str:
+    info = (hint or {}).get("exc_info") if hint else None
+    if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException):
+        return type(info[1]).__name__
+    value = _raised_value(event)
+    if value is not None:
+        return str(value.get("type") or "")
+    return ""
+
+
+def _is_job_duration_exceeded(event: dict, hint: Optional[dict]) -> bool:
+    """Wall-clock job cap: PostHog only, never Sentry."""
+    return _exception_type_name(event, hint) == "JobDurationExceeded"
+
+
+def _is_expected_studio_noise(event: dict, hint: Optional[dict]) -> bool:
+    """Drop Vision/provider timeouts and truncations already recorded in PostHog.
+
+    Requires error_code in {timeout, output_truncated} plus VisionRequestError or
+    provider-attribution tags. Plain local timeouts (e.g. subprocess) stay in Sentry.
+    """
+    tags = event.get("tags") or {}
+    if tags.get("error_code") not in EXPECTED_STUDIO_NOISE_CODES:
+        return False
+    if _exception_type_name(event, hint) == "VisionRequestError":
+        return True
+    return any(isinstance(tags.get(key), str) and tags.get(key) for key in _PROVIDER_ATTR_TAG_KEYS)
+
+
 def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
     """Recheck consent for every event, including long-running worker processes.
 
@@ -383,6 +472,10 @@ def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
     if not crash_reports_enabled():
         return None
     if _is_harmless_proactor_disconnect(event, hint):
+        return None
+    if _is_legacy_backend_release(event.get("release")):
+        return None
+    if _is_job_duration_exceeded(event, hint):
         return None
     clean = {k: event[k] for k in (
         "event_id", "timestamp", "platform", "level", "release", "environment", "sdk"
@@ -406,6 +499,10 @@ def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
             return None
     incoming = event.get("tags") or {}
     if _provider_expected(incoming.get("http_status"), incoming.get("upstream_error_type")):
+        return None
+    if _logging_provider_expected(event, hint):
+        return None
+    if _is_expected_studio_noise(event, hint):
         return None
     clean["exception"] = {"values": values}
     kind, fingerprint = _import_monitoring_fields(event, hint)
@@ -479,6 +576,28 @@ def _provider_expected(status: object, upstream: object) -> bool:
     if isinstance(status, int) and status in EXPECTED_PROVIDER_HTTP:
         return True
     return isinstance(upstream, str) and upstream in EXPECTED_PROVIDER_UPSTREAM
+
+
+def _logging_provider_expected(event: dict, hint: Optional[dict]) -> bool:
+    """Drop expected upstream `_LogSafeLLMError`s captured by LoggingIntegration without tags."""
+    if not (event.get("logger") or (hint and hint.get("log_record"))):
+        return False
+    info = (hint or {}).get("exc_info") if hint else None
+    if not (isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException)):
+        return False
+    exc = info[1]
+    from backend.core.llm_telemetry import _LogSafeLLMError
+    if not isinstance(exc, _LogSafeLLMError):
+        return False
+    snap = getattr(exc, "attribution", None)
+    status = getattr(exc, "http_status", None) or getattr(exc, "status_code", None)
+    if status is None and snap is not None:
+        status = getattr(snap, "http_status", None)
+    upstream = getattr(snap, "upstream_error_type", None) if snap is not None else None
+    if not upstream:
+        from backend.core.upstream_errors import classify_exception
+        upstream = classify_exception(exc).error_type.value
+    return _provider_expected(status, upstream)
 
 
 # one machine stuck in a loop must not use up the project quota.
@@ -790,6 +909,8 @@ def capture_studio_exception(error: Exception, phase: str, *, analysis_mode=None
     from backend.core.project_cancellation import ProjectDeleted
     if isinstance(error, ProjectDeleted):
         return None  # the user deleted the project mid-run: expected, not a crash (RC156 #12)
+    if type(error).__name__ == "JobDurationExceeded":
+        return None  # wall-clock cap: PostHog only (quota guard)
     try:
         code = studio_error_code(error)
         if code in UNREPORTED_STUDIO_ERROR_CODES:

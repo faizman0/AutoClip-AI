@@ -1,3 +1,4 @@
+import type { HtmlTemplateChoice } from './editingStyle'
 import type { AttemptReceipt } from '../../analytics/workflow'
 export type Goal = 'content' | 'highlight' | 'promo'
 export type Language = 'source' | 'zh' | 'en' | 'ja'
@@ -53,13 +54,15 @@ export function patchShot(scene: Scene, time: number, changes: Partial<CropPoint
 export interface Candidate extends Scene { kind: 'visual' | 'legacy' }
 export interface CandidateList { duration: number; candidates: Candidate[]; warnings: string[] }
 export interface Packaging {
-  version: 1; template: 'interview_zh' | 'podcast_en'; audience_language: 'zh' | 'en'; source_language: 'zh' | 'en' | 'other'
+  version: 1; template: 'interview_zh' | 'podcast_en'; audience_language: 'zh' | 'en' | 'ja'; source_language: 'zh' | 'en' | 'ja' | 'other'
   title_lines: string[]; title_accent_line: number
   cues: { start: number; end: number; text: string; original: string }[]
   speakers: { at: number; name: string; role: string }[]
   tags: { at: number; text: string }[]; tags_enabled: boolean; captions_enabled?: boolean
+  issue?: string; issue_enabled?: boolean; title_enabled?: boolean
   highlights: { at: number; text: string }[]
   burned_captions: boolean; fallback: boolean
+  fallback_captions?: 'source' | 'translated' | null
   style?: 'classic' | 'boxed' | 'spotlight' | 'pop' | 'cinematic' | null
   mood?: 'calm' | 'serious' | 'bold' | 'warm' | 'playful' | null
   palette?: 'azure' | 'amber' | 'coral' | 'mint' | 'lemon' | 'rose' | 'lilac' | null
@@ -72,6 +75,7 @@ export interface Draft {
   subtitles: boolean; subtitle_style?: SubtitleStyle; original_audio: boolean; revision: number; updated_at: string; origin: string
   parent_draft_id?: string | null; parent_revision?: number | null
   /** Automatic template packaging; kept as-is on save so edits never drop it. */
+  html_template?: HtmlTemplateChoice | null
   packaging?: Packaging | null
 }
 export interface QaCheck { checker: 'avsync' | 'face' | 'loudness' | 'jitter' | 'ending'; outcome: 'pass' | 'fail' | 'skip'; bucket: string; duration_ms: number }
@@ -79,7 +83,12 @@ export interface QaReport { schema_version: 1; mode: 'shadow'; duration_ms: numb
 export interface RenderJob {
   job_id: string; draft_id: string; title: string; revision: number
   status: 'queued' | 'running' | 'completed' | 'failed'; percent: number; created_at: string; error?: string
+  post?: PostCopy
+  cover_revision?: string
+  cover_pending?: boolean
   brand_outro?: boolean
+  requested_template?: HtmlTemplateChoice
+  html_template?: HtmlTemplateChoice
   result?: { width: number; height: number; duration: number; warnings: string[]; outro_applied?: boolean; template_render?: { template?: string } }
   qa?: QaReport | null
 }
@@ -107,7 +116,7 @@ export interface GenerationState {
   quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'
   /** Consecutive failed attempts after the last success, and whether the last two share an error_code. */
   repeat_failure?: { count: number; same_code: boolean }
-  html_template?: 'editorial' | 'street' | 'news' | 'cinema' | 'classic'
+  html_template?: string
   recommended_template?: 'editorial' | 'street' | 'classic'
   accepted_recommendation?: boolean
 }
@@ -119,12 +128,14 @@ export interface PlatformStrategySummary {
 
 export interface Workspace {
   schema_version?: number; plan?: ImportPlan
+  material_origin?: 'sample' | 'user' | 'obs' | 'unknown'
+  import_source?: string | null
   drafts: Draft[]; events: Scene[]; jobs: RenderJob[]; output_variants?: OutputVariant[]; generation?: GenerationState
   /** Backend attempt receipts (#419), oldest first. */
   attempts?: AttemptReceipt[]
   /** Live pipeline resume hint from workspace(); FailureActions retry copy. */
   resume_point?: { point: string; label: string } | null
-  analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note: string; sample_interval: number }; outcome?: 'completed' | 'partial' | 'failed' }
+  analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note?: string; sample_interval?: number }; outcome?: 'completed' | 'partial' | 'failed' }
 }
 export const languages = [{ value: 'source', label: '原语言' }, { value: 'zh', label: '简体中文' }, { value: 'en', label: 'English' }, { value: 'ja', label: '日本語' }] as const
 export const emptyWorkspace: Workspace = { drafts: [], events: [], jobs: [], analysis: null }
@@ -166,10 +177,12 @@ export function portraitDesign(draft: Draft): Draft {
 export interface SourceWindow { start: number; end: number }
 
 export interface ImportOptions {
+  auto_start?: boolean
+  platforms?: string[]
   goal: 'auto' | Goal; language: Language; aspect: Draft['aspect'] | null
   duration: number | null; instruction: string
   portrait_style?: 'auto' | 'interview' | 'podcast'
-  html_template?: 'editorial' | 'street' | 'news' | 'cinema' | 'classic'
+  html_template?: string
   source_window?: SourceWindow | null
 }
 
@@ -185,6 +198,8 @@ export interface ImportPlan {
   id: string; source_duration?:number; suggested_goals: Goal[]; selected_goals?: Goal[]
   mode: 'ai' | 'manual' | 'fallback' | 'local'; content_type: string; reason: string; confidence: number
   preferences: {goal: Goal; language: Language; aspect: Draft['aspect']; duration: number}
+  confirmed_preferences?: ImportPlan['preferences']
+  goal_preferences?: Partial<Record<Goal, ImportPlan['preferences']>>
   overrides: ImportOptions
 }
 export const defaultImportOptions: ImportOptions = {goal:'auto', language:'source', aspect:null, duration:null, instruction:'', portrait_style:'auto'}

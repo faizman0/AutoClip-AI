@@ -6,7 +6,7 @@ const { runInSandbox } = require('./vm-sandbox.cjs')
 const ts = require('typescript')
 const { createInstance } = require('i18next')
 const root = path.join(__dirname, '../src/i18n')
-const langs = ['zh','en','ja','ko','es','pt','ru','fr']
+const langs = ['zh','zh-TW','en','ja','ko','es','pt','ru','fr','id','tr','vi','de','it','pl','th','nl','uk','hi','ar']
 const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(fs.readFileSync(path.join(root, 'locales', l + '.json'), 'utf8'))]))
 test('locale JSON objects have no duplicate keys', () => {
   for (const lang of langs) {
@@ -32,9 +32,22 @@ test('locale detection respects saved preference, regional variants and ordered 
   assert.equal(resolveLanguage('fr', ['es-MX']), 'fr')
   for (const tag of ['es-MX','es-419','es-ES']) assert.equal(resolveLanguage('system', [tag]), 'es')
   for (const tag of ['pt-BR','pt-PT']) assert.equal(resolveLanguage(null, [tag]), 'pt')
-  assert.equal(resolveLanguage(null, ['ar-SA', 'ru-RU', 'en']), 'ru')
-  assert.equal(resolveLanguage('__proto__', ['zh-TW']), 'zh')
-  assert.equal(resolveLanguage(null, ['de-DE']), 'en')
+  assert.equal(resolveLanguage(null, ['sv-SE', 'ru-RU', 'en']), 'ru')
+  assert.equal(resolveLanguage('__proto__', ['zh-TW']), 'zh-TW')
+  for (const tag of ['zh-TW','zh-HK','zh-MO','zh-Hant','zh-Hant-TW','zh_TW']) assert.equal(resolveLanguage(null, [tag]), 'zh-TW')
+  for (const tag of ['zh-CN','zh-SG','zh-Hans','zh']) assert.equal(resolveLanguage(null, [tag]), 'zh')
+  assert.equal(resolveLanguage(null, ['de-DE']), 'de')
+  assert.equal(resolveLanguage(null, ['id-ID']), 'id')
+  assert.equal(resolveLanguage(null, ['tr-TR']), 'tr')
+  assert.equal(resolveLanguage(null, ['vi-VN']), 'vi')
+  assert.equal(resolveLanguage(null, ['it-IT']), 'it')
+  assert.equal(resolveLanguage(null, ['pl-PL']), 'pl')
+  assert.equal(resolveLanguage(null, ['th-TH']), 'th')
+  assert.equal(resolveLanguage(null, ['nl-NL']), 'nl')
+  assert.equal(resolveLanguage(null, ['uk-UA']), 'uk')
+  assert.equal(resolveLanguage(null, ['hi-IN']), 'hi')
+  assert.equal(resolveLanguage(null, ['ar-SA']), 'ar')
+  assert.equal(resolveLanguage(null, ['sv-SE']), 'en')
 })
 test('unavailable or corrupt storage falls back to system language', () => {
   assert.equal(loadResolver({getItem:()=>{throw Error('denied')}}).readPreference(), 'system')
@@ -118,7 +131,7 @@ test('Studio dynamic label maps and validation messages have translations in all
       if(ts.isStringLiteral(node)&&/[\u4e00-\u9fff]/.test(node.text)&&!['简体中文','日本語'].includes(node.text)) {
         for(const lang of langs) {
           assert.ok(Object.hasOwn(catalogs[lang],node.text),`${name}: ${lang}: ${node.text}`)
-          if(lang!=='zh') assert.notEqual(catalogs[lang][node.text],node.text,`${lang}: ${node.text}`)
+          if(lang!=='zh'&&lang!=='zh-TW') assert.notEqual(catalogs[lang][node.text],node.text,`${lang}: ${node.text}`)
         }
       }
       ts.forEachChild(node,visit)
@@ -135,6 +148,64 @@ test('feedback dialog discloses developer delivery in every locale', () => {
   }
   assert.ok(catalogs.zh[key].includes('GitHub Issue'))
   assert.ok(catalogs.en[key].includes('GitHub Issue'))
+})
+
+test('reverted caption-correction copy stays out while diagnostics copy stays in every locale', () => {
+  const kept = [
+    'settings.diagnostics.report',
+    'settings.diagnostics.report_hint',
+    '我们会收集本次错误信息，帮助改善体验，可在设置中关闭。',
+    '这次不会自动发送内容。可以在设置中打开。',
+    'settings.diagnostics.clip',
+    'settings.diagnostics.clip_hint',
+    'settings.diagnostics.original',
+    'settings.diagnostics.original_hint',
+    'settings.diagnostics.privacy', 'settings.diagnostics.privacy_use', 'settings.diagnostics.privacy_content', 'settings.diagnostics.privacy_video', 'settings.diagnostics.privacy_stop',
+    '提交诊断',
+    '看看将要发送的内容。这一次的素材需要逐项勾选，不会自动带上。本地视频在确认说明之后会压缩并上传短片段；完整原片默认关闭。视频链接只发送清洗后的链接，不发送下载下来的视频。已上传的诊断会在 14 天后自动删除。用于排查和改进，不会用于训练模型。',
+    '短片段（压缩后约 60 秒，有失败时间就围着它截取）',
+    '本地视频默认会压缩并上传这次失败附近的短片段。没有失败时间时，用片头约 60 秒。短片段可能包含私人内容。完整原片默认不上传，需要你打开开关。如果这次用的是视频链接，只发送清洗后的链接，不发送下载下来的视频。字幕正文不会自动上传。',
+    '完整原片（这一次需要勾选）',
+    '字幕文本（默认不发送）',
+    '保存到本机',
+    '已保存到本机。',
+    '诊断已排队',
+    '诊断没有提交',
+    '已取消上传',
+    '删除已上传的诊断',
+    '以后的失败也自动发送脱敏诊断',
+    '只对打开这项之后的新失败生效，不会补传以前的失败。',
+    'settings.diagnostics.disabled',
+    '我将对照清单再提交',
+    '这次失败没有可关联的尝试编号，仍然可以写下反馈。',
+    '将随诊断一起发送的字段',
+    '不含 API 密钥、字幕正文、项目名或个人路径。自动发送的是脱敏诊断；完整原片和短片段可以单独关闭。',
+    '诊断设置没有保存，请重试。',
+  ]
+  const removed = [
+    '字幕翻译尚未完成，请检查后再发布',
+    '字幕翻译已完成，使用简化包装',
+    '片尾完整性需要复核，请预览最后一段',
+    '只重试字幕翻译',
+    '补译后请保存并重新导出，已有成片保留。',
+    '逐句校对',
+    '译文覆盖完整不代表意思正确。修改后请保存并重新导出。',
+    '选择字幕句子',
+    '原句',
+    '修改此句字幕',
+    '字幕不能为空',
+    '人工修改将随草稿保存，补译其他句子时保留。',
+    '试听原句',
+    '重译此句',
+    '草稿已修改，未应用迟到的翻译结果，请重试',
+    '原字幕或选段已变化，请核对人工修改后再重试',
+    '字幕句子不存在',
+    '此句重译未完成，原有字幕已保留，请稍后重试',
+  ]
+  for (const lang of langs) {
+    for (const key of kept) assert.ok(Object.hasOwn(catalogs[lang], key) && catalogs[lang][key].trim(), `${lang}: ${key}`)
+    for (const key of removed) assert.equal(Object.hasOwn(catalogs[lang], key), false, `${lang}: ${key}`)
+  }
 })
 
 test('feedback disclosure tells every locale that send goes through PostHog', () => {

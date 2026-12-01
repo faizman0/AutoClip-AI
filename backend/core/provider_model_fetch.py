@@ -21,6 +21,7 @@ from backend.core.llm_telemetry import hostname_of_base_url
 from backend.core.upstream_errors import (
     ClassifiedUpstreamError,
     UpstreamErrorType,
+    classify_provider_429,
     classify_upstream_error,
     hint_key_for,
     is_retryable,
@@ -61,8 +62,7 @@ class AccountModelList:
     # Connection-test telemetry only: integer upstream status and a coarse network kind.
     http_status: int = 0
     network_kind: str = ""
-    # Live capability from the account list. Only ``multimodal`` is stored: a Text
-    # tag never vetoes the name heuristic. Not part of the public API payload.
+    # Internal eligibility for recovery, classified from the same rows as settings.
     capabilities: dict[str, str] = field(default_factory=dict)
 
     def as_api(self) -> dict:
@@ -129,9 +129,7 @@ def normalize_model_id(raw: Any) -> str:
     return name
 
 
-_NON_CHAT_CATEGORIES = frozenset({"image", "video", "audio"})
 _VISION_TAGS = frozenset({"vision", "omni"})
-_CHAT_TAGS = frozenset({"text", "vision", "omni"})
 
 
 def capability_from_tags(tags: Any) -> str | None:
@@ -150,47 +148,15 @@ def capability_from_tags(tags: Any) -> str | None:
     return None
 
 
-def apimart_listing_entry(item: Any) -> tuple[str, str | None] | None:
-    """One APIMart ``/v1/models`` row. None drops image, video, audio, and non-chat tags."""
-    if isinstance(item, str):
-        name = normalize_model_id(item)
-        return (name, None) if name else None
-    if not isinstance(item, Mapping):
-        return None
-    name = normalize_model_id(item.get("id") or item.get("name"))
-    if not name:
-        return None
-    from backend.core.model_catalog import is_non_chat_family
-    category = str(item.get("category") or "").strip().lower()
-    if category in _NON_CHAT_CATEGORIES or is_non_chat_family(name):
-        return None
-    tags = item.get("capability_tags")
-    capability = capability_from_tags(tags)
-    if isinstance(tags, list) and tags and capability is None:
-        lowered = {str(tag).strip().lower() for tag in tags if str(tag).strip()}
-        if lowered and not (lowered & _CHAT_TAGS):
-            return None
-    return name, capability
-
-
 def _page_models(payload: Any, protocol: str, provider: str) -> tuple[list[str], dict[str, str]]:
-    if (provider or "").strip().lower() != "apimart":
-        return extract_model_ids(payload, protocol=protocol), {}
-    ids: list[str] = []
-    capabilities: dict[str, str] = {}
-    seen: set[str] = set()
-    for item in _payload_items(payload, protocol):
-        entry = apimart_listing_entry(item)
-        if not entry:
-            continue
-        name, capability = entry
-        if name in seen:
-            continue
-        seen.add(name)
-        ids.append(name)
-        if capability:
-            capabilities[name] = capability
-    return ids, capabilities
+    from backend.core.model_registry import listed_chat_capabilities
+    items = _payload_items(payload, protocol)
+    ids = extract_model_ids(payload, protocol=protocol)
+    classified = listed_chat_capabilities(provider, items)
+    if provider == 'apimart':
+        # Its expanded list also contains video and audio products.
+        ids = [name for name in ids if name in classified]
+    return ids, classified
 
 
 def _stamp_provider_query(url: str, provider: str) -> str:
@@ -403,10 +369,36 @@ def _is_models_page(payload: Any, protocol: str) -> bool:
     return isinstance(payload.get("models"), list)
 
 
+def _should_retry_direct_without_proxy(exc: BaseException, trust_env: bool) -> bool:
+    """When a stale/broken system proxy blocks a reachable host (e.g. api.deepseek.com on Windows),
+    retry once with trust_env=False before reporting a connection failure."""
+    if not trust_env:
+        return False
+    import httpx
+    if isinstance(exc, httpx.ProxyError):
+        return True
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        try:
+            import urllib.request
+            return bool(urllib.request.getproxies())
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def _default_http_get(url: str, *, headers: Mapping[str, str], timeout: float, trust_env: bool) -> Any:
     import httpx
-    with httpx.Client(timeout=timeout, trust_env=trust_env, follow_redirects=False) as client:
-        return client.get(url, headers=dict(headers))
+    try:
+        with httpx.Client(timeout=timeout, trust_env=trust_env, follow_redirects=False) as client:
+            return client.get(url, headers=dict(headers))
+    except httpx.RequestError as first_exc:
+        if _should_retry_direct_without_proxy(first_exc, trust_env):
+            try:
+                with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+                    return client.get(url, headers=dict(headers))
+            except httpx.RequestError:
+                raise first_exc
+        raise
 
 
 def _response_text(response: Any) -> str:
@@ -432,18 +424,21 @@ def fetch_provider_models(
     protocol: Optional[str] = None,
     auth: Optional[str] = None,
     http: Optional[HttpGet] = None,
+    extra_headers: Optional[Mapping[str, str]] = None,
     timeout: float = MODELS_TIMEOUT_SEC,
 ) -> AccountModelList:
     """GET ``{base}/models`` with protocol headers, pagination, and layered errors."""
     resolved_protocol = resolve_protocol(provider, protocol)
     resolved_auth = resolve_auth(provider, auth)
     host = _host(base_url)
-    preflight = _preflight(base_url, resolved_protocol, resolved_auth, api_key)
+    from backend.core.custom_request_options import CustomRequestOptions, merge_headers
+    custom = CustomRequestOptions(http_headers=extra_headers).http_headers
+    preflight = _preflight(base_url, resolved_protocol, 'none' if custom and not api_key else resolved_auth, api_key)
     if preflight:
         return _failed(preflight, host)
 
     getter = http or _default_http_get
-    headers = _headers(resolved_protocol, api_key, resolved_auth)
+    headers = merge_headers(_headers(resolved_protocol, api_key, resolved_auth), custom)
     url = _models_url(base_url, resolved_protocol)
     if resolved_protocol == "anthropic-messages":
         url = _with_query(url, limit=ANTHROPIC_PAGE_SIZE)
@@ -481,9 +476,10 @@ def fetch_provider_models(
             break
 
         status = int(getattr(response, "status_code", 0) or 0)
-        if status == 429 or 500 <= status <= 599:
-            error_type = UpstreamErrorType.RATE_LIMITED if status == 429 else UpstreamErrorType.UPSTREAM_UNAVAILABLE
-            return _failed(_as_classified(error_type), host, pages=pages, http_status=status)
+        if status == 429:
+            return _failed(classify_provider_429(_response_text(response)[:4000]), host, pages=pages, http_status=status)
+        if 500 <= status <= 599:
+            return _failed(_as_classified(UpstreamErrorType.UPSTREAM_UNAVAILABLE), host, pages=pages, http_status=status)
         text = _response_text(response)[:4000]
         content_type = _content_type(response)
         if _looks_like_html(text, content_type):
@@ -562,6 +558,7 @@ def list_account_models(
     protocol: Optional[str] = None,
     auth: Optional[str] = None,
     http: Optional[HttpGet] = None,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> AccountModelList:
     """Public entry: fetch, intersect with preset candidates, backfill order."""
     return fetch_provider_models(
@@ -571,6 +568,7 @@ def list_account_models(
         protocol=protocol,
         auth=auth,
         http=http,
+        **({'extra_headers': extra_headers} if extra_headers else {}),
     )
 
 
@@ -580,9 +578,11 @@ def get_models(
     provider: str = "compatible",
     *,
     http: Optional[HttpGet] = None,
+    extra_headers: Optional[Mapping[str, str]] = None,
 ) -> tuple[list[str], Optional[ClassifiedUpstreamError], AccountModelList]:
     """Drop-in for settings validation: ``(ids, error, full_result)``."""
-    result = list_account_models(base_url=base, api_key=api_key, provider=provider, http=http)
+    result = list_account_models(base_url=base, api_key=api_key, provider=provider, http=http,
+                                 **({'extra_headers': extra_headers} if extra_headers else {}))
     if not result.ok:
         classified = _as_classified(result.error_type or UpstreamErrorType.UNKNOWN)
         if result.hint_key:

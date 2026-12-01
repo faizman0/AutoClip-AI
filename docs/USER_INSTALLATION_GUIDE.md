@@ -8,7 +8,7 @@
 | --- | --- |
 | macOS · Apple Silicon（M 系列） | [下载桌面版](https://github.com/zhouxiaoka/autoclip/releases/latest)，选择名称含 `aarch64` 的 `.dmg` |
 | Windows 10 / 11 · x64 | [下载桌面版](https://github.com/zhouxiaoka/autoclip/releases/latest)，选择名称含 `x64-setup.exe` 的安装包 |
-| Intel Mac / Linux / 自建服务 | 目前没有桌面安装包。用 [Docker](../DOCKER.md) 或 [CLI](CLI_AND_MCP.md) |
+| Intel Mac / Linux / 自建服务 | 目前没有桌面安装包。用 [Docker](DOCKER.md) 或 [CLI](CLI_AND_MCP.md) |
 
 以 Release 页面实际提供的安装包和系统要求为准。不要把源码压缩包 `Source code` 当作安装包。桌面版内置 Python 和 FFmpeg；本地语言模型、语音转写组件和模型文件需要另外准备。
 
@@ -23,6 +23,15 @@
 ### Windows
 
 运行 `x64-setup.exe` 并按向导安装。安装包按用户安装，无需常规使用管理员权限；缺少 WebView2 时，安装器可能需要联网下载。若 SmartScreen 拦截，点「更多信息 → 仍要运行」。先确认安装包来自本仓库的 Releases。
+
+### 未签名提示与 SHA-256 校验
+
+桌面安装包目前尚未购置 Windows 代码签名证书与 Apple 公证（计划见 [#119](https://github.com/zhouxiaoka/autoclip/issues/119)），且内置了便携 Python 与 FFmpeg，因此新版本可能触发 Windows SmartScreen、杀毒软件启发式误报或 macOS Gatekeeper 拦截。所有正式安装包均由公开 GitHub Actions（`Desktop Build`）从对应 tag 自动构建，可在对应 Release 的附件 `build-provenance.json` 中核对源码 commit 与安装包 SHA-256：
+
+- Windows PowerShell：`Get-FileHash AutoClip.Desktop_<version>_x64-setup.exe -Algorithm SHA256`
+- macOS 终端：`shasum -a 256 AutoClip.Desktop_<version>_aarch64.dmg`
+
+如不希望运行未签名安装包，可改用 Docker（`DOCKER.md`）、CLI/MCP（`uvx autoclip-mcp`）或从源码启动。
 
 ## 第一次使用
 

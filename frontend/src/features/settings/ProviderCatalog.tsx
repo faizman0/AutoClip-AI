@@ -9,6 +9,7 @@ import {
 } from './providerCatalogView'
 import { providerIcon } from './providerIcons'
 import ProviderQualityMarks from './providerQualityMarks'
+import { promotionAllowsUpsell, promotionBadge, promotionRecommends, promotionRegisterUrl } from './sponsorPromoState'
 
 const FILTER_KEY: Record<CapabilityFilter, string> = {
   all: 'settings.providers.filter.all',
@@ -29,9 +30,10 @@ const GROUP_KEY: Record<ProviderGroupId, string> = {
 
 function actionLabel(preset: ProviderPreset, connected: boolean, configured = false): string {
   if (connected) return preset.id === 'whisper' || preset.id === 'sensevoice' ? t('settings.providers.available') : t('settings.providers.connected')
+  if (connectKind(preset) === 'oauth_subscription') return t('settings.providers.chatgpt_subscription.action_login')
   if (configured) return t('已配置')
   if (connectKind(preset) === 'needs_endpoint') return t('settings.providers.needs_endpoint')
-  if (preset.sponsor) return t('settings.providers.one_click')
+  if (promotionRegisterUrl(preset.id, preset.sponsor?.register_url || '')) return t('settings.providers.one_click')
   return t('settings.providers.configure')
 }
 
@@ -43,10 +45,11 @@ function matchesCustom(connection: Connection, query: string, filter: Capability
 }
 
 function CustomCard({
-  connection, selected, onOpen,
+  connection, selected, unsaved = false, onOpen,
 }: {
   connection: Connection
   selected: boolean
+  unsaved?: boolean
   onOpen: (id: string) => void
 }) {
   const id = customCatalogId(connection.id)
@@ -56,22 +59,26 @@ function CustomCard({
       className={`ac-provider-card${selected ? ' is-selected' : ''}`}
       data-provider-id={id}
       data-connect-kind="compatible"
+      data-unsaved={unsaved ? '1' : undefined}
       aria-current={selected || undefined}
       onClick={() => onOpen(id)}
     >
       <span className="ac-provider-mark" aria-hidden>{(connection.name.charAt(0) || '?').toUpperCase()}</span>
       <span className="ac-provider-card-body">
-        <span className="ac-provider-card-title">{connection.name || t('自定义 OpenAI 兼容接口')}</span>
+        <span className="ac-provider-card-title">
+          {connection.name || t('自定义 OpenAI 兼容接口')}
+          {unsaved && <span className="ac-badge">{t('有未保存的更改')}</span>}
+        </span>
       </span>
       <span className="ac-provider-card-action">
-        <span className="ac-provider-action-label">{t('settings.providers.repair_custom')}</span>
+        <span className="ac-provider-action-label">{t(connection.validation_status === 'failed' ? 'settings.providers.repair_custom' : '编辑')}</span>
       </span>
     </button>
   )
 }
 
-function ProviderMark({ presetId, letter }: { presetId: string; letter: string }) {
-  const icon = providerIcon(presetId)
+function ProviderMark({ presetId, iconUrl, letter }: { presetId: string; iconUrl?: string; letter: string }) {
+  const icon = providerIcon(presetId, iconUrl)
   if (!icon) return <span className="ac-provider-mark" aria-hidden>{letter}</span>
   return (
     <span className={`ac-provider-mark has-icon is-${icon.tone}`} aria-hidden>
@@ -90,6 +97,9 @@ function ProviderCard({
   onOpen: (id: string) => void
 }) {
   const connected = isCatalogConnected(settings, preset, asrReady)
+  const recommended = promotionRecommends(preset.id)
+  const upsell = promotionAllowsUpsell(preset.id)
+  const customBadge = promotionBadge(preset.id)
   const caps = preset.capabilities.filter((capability): capability is Exclude<CapabilityFilter, 'all'> => capability !== 'all' && capability in FILTER_KEY)
   return (
     <button
@@ -100,11 +110,23 @@ function ProviderCard({
       aria-current={selected || undefined}
       onClick={() => onOpen(preset.id)}
     >
-      <ProviderMark presetId={preset.id} letter={initialLetter(preset)} />
+      <ProviderMark presetId={preset.id} iconUrl={preset.icon_url} letter={initialLetter(preset)} />
       <span className="ac-provider-card-body">
         <span className="ac-provider-card-title">
           {t(displayNameOf(preset))}
-          {preset.sponsor && <span className="ac-badge">{t('settings.providers.badge.sponsor')}</span>}
+          {connectKind(preset) === 'oauth_subscription' && <span className="ac-badge">Beta</span>}
+          {customBadge !== undefined
+            ? (customBadge ? <span className="ac-badge">{customBadge}</span> : null)
+            : (
+              <>
+                {(preset.sponsor || recommended) && recommended && <span className="ac-badge">{t('推荐')}</span>}
+                {preset.sponsor && !recommended && upsell && (
+                  preset.dynamic
+                    ? (preset.sponsor.offer ? <span className="ac-badge">{preset.sponsor.offer}</span> : null)
+                    : <span className="ac-badge">{t('settings.providers.badge.sponsor')}</span>
+                )}
+              </>
+            )}
         </span>
         {caps.length > 0 && (
           <span className="ac-provider-caps">
@@ -125,7 +147,7 @@ function ProviderCard({
 }
 
 export default function ProviderCatalog({
-  settings, query, filter, moreOpen, selectedId, asrReady = {}, onQuery, onFilter, onToggleMore, onOpen, onAdd,
+  settings, query, filter, moreOpen, selectedId, asrReady = {}, unsavedConnectionIds, chatgptSubscriptionEnabled = true, onQuery, onFilter, onToggleMore, onOpen, onAdd,
 }: {
   settings: ModelSettings
   query: string
@@ -133,13 +155,15 @@ export default function ProviderCatalog({
   moreOpen: boolean
   selectedId?: string | null
   asrReady?: LocalAsrReady
+  unsavedConnectionIds?: ReadonlySet<string>
+  chatgptSubscriptionEnabled?: boolean
   onQuery: (value: string) => void
   onFilter: (value: CapabilityFilter) => void
   onToggleMore: () => void
   onOpen: (id: string) => void
   onAdd?: () => void
 }) {
-  const visible = filterCatalog(query, filter)
+  const visible = filterCatalog(query, filter, settings, chatgptSubscriptionEnabled)
   const groups = groupCatalog(visible)
   const customs = unmatchedCompatibleConnections(settings).filter(connection => matchesCustom(connection, query, filter))
   const expandMore = moreOpen || shouldExpandMore(query, filter, groups.more.length)
@@ -151,6 +175,7 @@ export default function ProviderCatalog({
           <span className="visually-hidden">{t('settings.providers.search')}</span>
           <input
             className="ac-input"
+            id="ai-provider-search"
             type="search"
             value={query}
             placeholder={t('settings.providers.search_placeholder')}
@@ -194,6 +219,7 @@ export default function ProviderCatalog({
                 key={connection.id}
                 connection={connection}
                 selected={selectedId === customCatalogId(connection.id)}
+                unsaved={!!unsavedConnectionIds?.has(connection.id)}
                 onOpen={onOpen}
               />
             ))}

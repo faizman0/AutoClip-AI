@@ -202,6 +202,18 @@ class TextProcessor:
         return chunks
 
     @staticmethod
+    def has_usable_srt(path: Path | None) -> bool:
+        """A file is usable only with a parsed, nonempty cue and a positive time span."""
+        if path is None or not Path(path).is_file():
+            return False
+        for cue in TextProcessor.parse_srt(Path(path)):
+            start = pysrt.SubRipTime.from_string(cue['start_time']).ordinal
+            end = pysrt.SubRipTime.from_string(cue['end_time']).ordinal
+            if cue['text'].strip() and 0 <= start < end:
+                return True
+        return False
+
+    @staticmethod
     def parse_srt(srt_path: Path) -> List[Dict]:
         """
         解析SRT字幕文件
@@ -221,11 +233,19 @@ class TextProcessor:
             return []
 
         try:
+            # Let pysrt detect a byte order mark before falling back to UTF-8, then common legacy encodings.
             try:
-                subs = pysrt.open(str(srt_path), encoding='utf-8')
+                subs = pysrt.open(str(srt_path))
             except UnicodeDecodeError:
-                logger.warning("UTF-8解码失败，尝试使用 utf-8-sig...")
-                subs = pysrt.open(str(srt_path), encoding='utf-8-sig')
+                subs = None
+                for enc in ("gb18030", "cp1252", "latin-1"):
+                    try:
+                        subs = pysrt.open(str(srt_path), encoding=enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if subs is None:
+                    raise
 
             subtitles = []
             for sub in subs:
@@ -315,4 +335,4 @@ class TextProcessor:
         hours = int(seconds // 3600)
         minutes = int((seconds % 3600) // 60)
         secs = int(seconds % 60)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}" 
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"

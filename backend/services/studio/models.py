@@ -1,9 +1,21 @@
 from backend.core.failure_codes import UserFacingError
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.services.studio.templates import registry as template_registry
 from backend.services.studio.templates.spec import HTML_TEMPLATE_IDS
+
+
+def _without_removed_caption_keys(value, keys: frozenset[str]):
+    """Drop caption-correction fields saved while #598 was on this RC.
+
+    The merge is reverted. These keys are not interpreted and are not written
+    back. Any other unknown key still fails validation.
+    """
+    if isinstance(value, dict) and not keys.isdisjoint(value):
+        return {key: item for key, item in value.items() if key not in keys}
+    return value
 
 Goal = Literal['content', 'highlight', 'promo']
 Language = Literal['source', 'zh', 'en', 'ja']
@@ -40,6 +52,11 @@ class Scene(BaseModel):
     # Speaker-following framing: piecewise-constant crop_x over the scene. Empty/None = static crop_x.
     crop_track: list[CropPoint] | None = Field(default=None, max_length=400)
 
+    @model_validator(mode='before')
+    @classmethod
+    def drop_removed_caption_anchor(cls, value):
+        return _without_removed_caption_keys(value, frozenset({'caption_end'}))
+
     @model_validator(mode='after')
     def interval(self):
         if self.end - self.start < .1:
@@ -59,6 +76,11 @@ class PackagingCue(BaseModel):
     original: str = Field(default='', max_length=900)
     emphasis: str = Field(default='', max_length=30)
     speaker: str = Field(default='', max_length=40)
+
+    @model_validator(mode='before')
+    @classmethod
+    def drop_removed_caption_identity(cls, value):
+        return _without_removed_caption_keys(value, frozenset({'source_id', 'source_text', 'manually_edited'}))
 
 
 class PackagingSpeaker(BaseModel):
@@ -111,10 +133,17 @@ class Packaging(BaseModel):
     them and still load, and classic ASS does not paint them.
     """
     model_config = ConfigDict(extra='forbid')
+
+    @model_validator(mode='before')
+    @classmethod
+    def drop_removed_caption_coverage(cls, value):
+        return _without_removed_caption_keys(
+            value, frozenset({'untranslated_cues', 'translation_status', 'translated_rows', 'translation_total_rows'}))
+
     version: Literal[1, 2] = 1
     template: str
-    audience_language: Literal['zh', 'en']
-    source_language: Literal['zh', 'en', 'other'] = 'other'
+    audience_language: Literal['zh', 'en', 'ja']
+    source_language: Literal['zh', 'en', 'ja', 'other'] = 'other'
     title_lines: list[str] = Field(default_factory=list, max_length=2)
     title_accent_line: int = Field(default=1, ge=0, le=1)
     cues: list[PackagingCue] = Field(default_factory=list, max_length=600)
@@ -128,6 +157,7 @@ class Packaging(BaseModel):
     highlights: list[PackagingMark] = Field(default_factory=list, max_length=40)
     burned_captions: bool = False
     fallback: bool = False
+    fallback_captions: Literal['source', 'translated'] | None = None
     # Visual style inside the classic templates; None = the golden default (classic / pop).
     style: Literal['classic', 'boxed', 'spotlight', 'pop', 'cinematic'] | None = None
     # Content mood chosen by the model; it picks the palette and style (packaging.choose_look).
@@ -138,6 +168,10 @@ class Packaging(BaseModel):
     deck: str = Field(default='', max_length=80)
     # Magazine folio, for example "DWARKESH PODCAST · 2026.04.15". Empty keeps 原片 only.
     issue: str = Field(default='', max_length=80)
+    # #722: allow hiding the original channel/source folio on editorial-style templates.
+    issue_enabled: bool = True
+    # #742: allow hiding burned opening/cover title cards on templates such as podcast_dark.
+    title_enabled: bool = True
     emphasis: list[PackagingMark] = Field(default_factory=list, max_length=12)
     numbers: list[PackagingNumber] = Field(default_factory=list, max_length=6)
     gloss: list[PackagingGloss] = Field(default_factory=list, max_length=6)
@@ -148,14 +182,13 @@ class Packaging(BaseModel):
         if any(len(line) > 40 for line in self.title_lines):
             raise UserFacingError('标题每行最多 40 个字符')
         classic = self.template in _CLASSIC_TEMPLATES
-        html = self.template in _HTML_TEMPLATES
+        html = template_registry.is_html_template(self.template)
         if not classic and not html:
             raise UserFacingError('未知包装模板')
         if html and self.version != 2:
             raise UserFacingError('HTML 模板需要 packaging version 2')
         if html:
-            from backend.services.studio.templates.registry import get
-            get(self.template)
+            template_registry.get(self.template)
         extended = bool(self.kicker or self.emphasis or self.numbers or self.gloss)
         if self.version == 1 and extended:
             raise UserFacingError('version 1 不包含扩展包装字段')
@@ -170,6 +203,12 @@ class Packaging(BaseModel):
 
 class Draft(BaseModel):
     model_config = ConfigDict(extra='forbid')
+
+    @model_validator(mode='before')
+    @classmethod
+    def drop_removed_ending_review(cls, value):
+        return _without_removed_caption_keys(value, frozenset({'ending_review_required'}))
+
     id: str = Field(pattern=r'^[a-zA-Z0-9_-]+$', max_length=100)
     title: str = Field(min_length=1, max_length=200)
     hook: str = Field(default='', max_length=120)
@@ -192,10 +231,20 @@ class Draft(BaseModel):
     origin: str = 'manual'
     parent_draft_id: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_-]+$', max_length=100)
     parent_revision: int | None = Field(default=None, ge=1)
+    # Frozen import choice for standalone drafts. Platform versions own their render settings.
+    html_template: str | None = None
+    creator_pack: dict | None = None
     packaging: Packaging | None = None
     # (top, bottom) of burned captions as fractions of the frame height, blurred out before layout:
     # an English version of a source with Chinese captions in the picture.
     caption_mask: tuple[float, float] | None = None
+
+    @field_validator('html_template')
+    @classmethod
+    def valid_draft_template(cls, value: str | None) -> str | None:
+        if value is not None and not template_registry.is_valid_style(value):
+            raise ValueError(f'不支持的剪辑风格: {value}')
+        return value
 
     @model_validator(mode='after')
     def title_version(self):
@@ -305,11 +354,18 @@ class OutputVariant(BaseModel):
     # Shadow quality report. Absent when the gate is off. Never changes the file.
     qa: QaReport | None = None
     # Set on the top three scored portrait clips when the import chose an HTML template.
-    html_template: Literal['editorial', 'street', 'news', 'cinema'] | None = None
+    html_template: str | None = None
     # The other automatic portrait clips record why they stayed on classic.
     html_fallback: Literal['rank'] | None = None
     # The import choice, kept when this clip renders classic because it was not in the top three.
-    requested_template: Literal['editorial', 'street', 'news', 'cinema'] | None = None
+    requested_template: str | None = None
+
+    @field_validator('html_template', 'requested_template')
+    @classmethod
+    def valid_variant_template(cls, value: str | None) -> str | None:
+        if value is not None and not template_registry.is_html_template(value):
+            raise ValueError(f'不支持的 HTML 模板: {value}')
+        return value
 
 
 class SourceWindow(BaseModel):
@@ -328,6 +384,7 @@ class SourceWindow(BaseModel):
 class ImportOptions(BaseModel):
     model_config = ConfigDict(extra='forbid')
     goal: Literal['auto', 'content', 'highlight', 'promo'] = 'auto'
+    replay_source: Literal['obs', 'twitch_archive', 'youtube_file', 'twitch_file', 'kick_file', 'discord_file', 'other_file'] | None = None
     language: Language = 'source'
     aspect: Literal['original', 'portrait', 'landscape'] | None = None
     duration: int | None = Field(default=None, ge=10, le=120)
@@ -335,10 +392,19 @@ class ImportOptions(BaseModel):
     platforms: list[str] = Field(default_factory=lambda: ['douyin'], min_length=1, max_length=8)
     auto_start: bool = False
     portrait_style: Literal['auto', 'interview', 'podcast'] = 'auto'
-    html_template: Literal['editorial', 'street', 'news', 'cinema', 'classic'] | None = None
-    recommended_template: Literal['editorial', 'street', 'classic'] | None = None
+    portrait_layout: Literal['auto', 'crop', 'blur'] = 'auto'
+    max_clips: int | None = Field(default=None, ge=1, le=20)
+    html_template: str | None = None
+    recommended_template: str | None = None
     branding: BrandingOptions = Field(default_factory=BrandingOptions)
     source_window: SourceWindow | None = None
+
+    @field_validator('html_template', 'recommended_template')
+    @classmethod
+    def valid_import_template(cls, value: str | None) -> str | None:
+        if value is not None and not template_registry.is_valid_style(value):
+            raise ValueError(f'不支持的剪辑风格: {value}')
+        return value
 
     @model_validator(mode='after')
     def unique_platforms(self):
@@ -373,3 +439,11 @@ class ConfirmPlan(BaseModel):
         if len(set(self.goals)) != len(self.goals):
             raise UserFacingError('制作类型不能重复')
         return self
+
+def import_project_data(name, options, *, url=None, browser=None):
+    from backend.schemas.project import ProjectCreate, ProjectType
+    return ProjectCreate(name=name, project_type=ProjectType.DEFAULT, source_url=url, settings={
+        'creative': {'goal': options.goal}, 'smart_import': options.model_dump(),
+        'import_staging': not options.auto_start, 'creative_browser': browser,
+        'platforms': options.platforms, 'brand_outro_enabled': options.branding.outro_enabled,
+    })

@@ -15,7 +15,9 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
+import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -25,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-PROVIDER_CHOICES = ("dashscope", "openai", "gemini", "deepseek", "seed", "kimi", "glm", "grok", "infistar", "api88", "apimart", "ollama", "lmstudio")
+PROVIDER_CHOICES = ("dashscope", "openai", "gemini", "deepseek", "seed", "kimi", "glm", "grok", "infistar", "api88", "apimart", "cometapi", "novita", "poyo", "ollama", "lmstudio")
 
 
 # ---------------------------------------------------------------- environment ---
@@ -151,7 +153,7 @@ def configure_llm(override: LLMOverride) -> Dict[str, Any]:
                 "dashscope": "dashscope_api_key", "openai": "openai_api_key",
                 "gemini": "gemini_api_key", "siliconflow": "siliconflow_api_key",
                 "deepseek": "deepseek_api_key",
-                "kimi": "kimi_api_key", "glm": "glm_api_key", "grok": "grok_api_key", "infistar": "infistar_api_key", "api88": "api88_api_key", "apimart": "apimart_api_key",
+                "kimi": "kimi_api_key", "glm": "glm_api_key", "grok": "grok_api_key", "infistar": "infistar_api_key", "api88": "api88_api_key", "apimart": "apimart_api_key", "cometapi": "cometapi_api_key", "novita": "novita_api_key", "poyo": "poyo_api_key",
                 "seed": "seed_api_key",
             }.get(provider)
             if key_field:
@@ -263,10 +265,15 @@ def _register_project(req: RunRequest, video_path: Path) -> None:
             video_path=str(video_path),
             thumbnail=thumbnail,
             processing_config={"source": "cli"},
-            project_metadata={"source_url": None, "via": "cli", "original_video": str(req.video)},
+            project_metadata={"source_url": None, "via": "cli", "original_video": str(req.video), "input_origin": "file"},
         )
         db.add(project)
         db.commit()
+        try:
+            from backend.services.diagnostics.source import record_input_origin
+            record_input_origin(str(project.id), "file")
+        except Exception:  # noqa: BLE001 - CLI import still proceeds if the diagnostics note cannot be written
+            logger.warning("input origin was not recorded", exc_info=True)
     finally:
         db.close()
 
@@ -527,6 +534,22 @@ def list_projects(limit: int = 50) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- doctor ---
+def _ffmpeg_has_libass(ffmpeg_bin: str) -> bool:
+    """Return True when the ffmpeg binary has libass (subtitles/ass filter) compiled in."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return bool(re.search(r"\b(?:subtitles|ass)\b", out))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def environment_report() -> Dict[str, Any]:
     """ffmpeg / whisper 运行时 / LLM 配置 / 数据目录一览，给 `autoclip doctor` 和 MCP 用。"""
     from backend.core.path_utils import get_data_directory
@@ -536,9 +559,26 @@ def environment_report() -> Dict[str, Any]:
     try:
         from backend.utils.ffmpeg_utils import get_ffmpeg_path
         ff = get_ffmpeg_path()
-        report["ffmpeg"] = {"ok": bool(ff and (Path(ff).exists() or shutil.which(ff))), "path": ff}
+        exists = bool(ff and (Path(ff).exists() or shutil.which(ff)))
+        if not exists:
+            report["ffmpeg"] = {"ok": False, "path": ff, "libass": False, "error": "未找到 ffmpeg"}
+        else:
+            has_libass = _ffmpeg_has_libass(ff)
+            if has_libass:
+                report["ffmpeg"] = {"ok": True, "path": ff, "libass": True}
+            else:
+                report["ffmpeg"] = {
+                    "ok": False,
+                    "path": ff,
+                    "libass": False,
+                    "error": (
+                        f"{ff} 缺少 libass（subtitles/ass 滤镜），无法烧录字幕。"
+                        "macOS 建议下载内置静态 FFmpeg 的 AutoClip 桌面版，或运行 "
+                        "brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libass"
+                    ),
+                }
     except Exception as e:  # noqa: BLE001
-        report["ffmpeg"] = {"ok": False, "error": str(e)}
+        report["ffmpeg"] = {"ok": False, "libass": False, "error": str(e)}
     try:
         st = whisper_runtime.get_status()
         report["whisper"] = {"ok": st.get("status") == "installed", "status": st.get("status"), "models_dir": str(whisper_runtime.get_models_dir())}

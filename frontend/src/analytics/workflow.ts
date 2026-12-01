@@ -52,7 +52,7 @@ export function canonOutcome(value: unknown): string | undefined {
 
 export function projectProperties(project: { settings?: Record<string, unknown>; processing_config?: Record<string, unknown>; material_origin?: unknown; example_version?: unknown }): Properties {
   const settings = project.processing_config || project.settings
-  const origin = project.material_origin || (settings ? settings.example === true ? 'sample' : 'user' : 'unknown')
+  const origin = project.material_origin || (settings ? settings.import_source === 'obs' ? 'obs' : settings.example === true ? 'sample' : 'user' : 'unknown')
   return safeStudioProperties({ material_origin: origin, example_version: project.example_version || settings?.example_version })
 }
 
@@ -62,11 +62,12 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
   const out: Properties = { studio_schema_version: 2 }
   const enums: Record<string, string[]> = {
     strategy_id: ['douyin', 'tiktok', 'instagram_reels', 'youtube_shorts', 'youtube_long', 'bilibili', 'xiaohongshu', 'original'],
-    material_origin: ['sample', 'user', 'unknown'], layout: ['crop', 'fit', 'blur', 'window'],
+    material_origin: ['sample', 'user', 'obs', 'unknown'], layout: ['crop', 'fit', 'blur', 'window'],
     generation_reason: ['content_complete', 'platform_append', 'platform_ineligible'],
     trigger: ['auto', 'manual', 'portrait_preset', 'hover', 'focus', 'keyboard', 'button', 'select', 'paste', 'drop', 'radar', 'watch', 'initial', 'retry', 'variant_retry', 'append_platform'], framing_outcome: ['framed', 'no_detection'],
     framing_status: ['installed', 'installing', 'failed', 'missing', 'not_installed', 'error'],
-    source_type: ['file', 'youtube', 'bilibili', 'other_url', 'visual_event', 'content_clip', 'studio', 'legacy'],
+    source_type: ['file', 'obs', 'twitch', 'youtube', 'bilibili', 'other_url', 'visual_event', 'content_clip', 'studio', 'legacy'],
+    replay_source: ['obs', 'twitch_file', 'youtube_file', 'kick_file', 'discord_file', 'other_file'],
     analysis_mode: ['subtitle', 'visual', 'auto'], goal: ['content', 'highlight', 'promo', 'auto'],
     aspect: ['original', 'portrait', 'landscape', 'auto'],
     portrait_style: ['auto', 'interview', 'podcast'], artifact_type: ['video', 'publish_kit', 'combined', 'cover_3x4'],
@@ -76,8 +77,9 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
     outcome: ['success', 'error', 'partial', 'downgraded', 'skipped', 'recommended', 'manual', 'fallback', 'scheduled', 'inbox', 'unknown', 'auto_started'],
     download_mode: ['native', 'browser'], gateway: ['bilibili', 'upload-post'],
     title_style: ['plain', 'impact', 'card', 'comic', 'neon', 'arena', 'editorial', 'pixel', 'frosted'],
-    share_target: ['copy_caption', 'use_case_discussion', 'copy_and_save'],
+    share_target: ['copy_caption', 'use_case_discussion', 'copy_and_save', 'github_star'],
     output_rating: ['ready', 'needs_edit', 'unusable'],
+    rating_trigger: ['card_dislike', 'post_download'],
     template: ['interview_zh', 'podcast_en', 'landscape', 'none', 'editorial', 'street', 'news', 'cinema', 'classic'],
     requested_template: ['interview_zh', 'podcast_en', 'landscape', 'none', 'editorial', 'street', 'news', 'cinema', 'classic'],
     from_template: ['interview_zh', 'podcast_en', 'landscape', 'none', 'editorial', 'street', 'news', 'cinema', 'classic'],
@@ -103,7 +105,7 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
     qa_mode: ['shadow'],
     failure_stage: ['screening', 'dispatch', 'production', 'ingest', 'subtitle', 'analyze', 'vision', 'render', 'outline', 'timeline', 'scoring', 'title', 'clustering', 'other'],
     route: ['subtitle', 'visual'],
-    provider: ['apimart', 'api88', 'infistar', 'deepseek', 'dashscope', 'siliconflow', 'seed', 'glm', 'kimi', 'minimax-cn', 'xiaomi', 'openai', 'gemini', 'whisper', 'sensevoice', 'ollama', 'lmstudio', 'openrouter', 'anthropic', 'grok', 'groq', 'mistral', 'together', 'fireworks', 'huggingface', 'nvidia', 'cerebras', 'baseten', 'azure-openai', 'amazon-bedrock', 'google-vertex', 'cloudflare-workers-ai', 'cloudflare-ai-gateway', 'vercel-ai-gateway', 'moonshotai', 'minimax', 'ant-ling', 'qianfan', 'hunyuan', 'byteplus-modelark', 'compatible', 'other', 'whisper_local', 'sensevoice_local', 'cloud'],
+    provider: ['apimart', 'chatgpt_subscription', 'api88', 'infistar', 'cometapi', 'novita', 'poyo', 'deepseek', 'dashscope', 'siliconflow', 'seed', 'glm', 'kimi', 'minimax-cn', 'xiaomi', 'openai', 'gemini', 'whisper', 'sensevoice', 'ollama', 'lmstudio', 'openrouter', 'anthropic', 'grok', 'groq', 'mistral', 'together', 'fireworks', 'huggingface', 'nvidia', 'cerebras', 'baseten', 'azure-openai', 'amazon-bedrock', 'google-vertex', 'cloudflare-workers-ai', 'cloudflare-ai-gateway', 'vercel-ai-gateway', 'moonshotai', 'minimax', 'ant-ling', 'qianfan', 'hunyuan', 'byteplus-modelark', 'compatible', 'other', 'whisper_local', 'sensevoice_local', 'cloud'],
     config_source: ['preset', 'customized'],
     attribution_source: ['request', 'phase', 'local'],
     shutdown_kind: ['clean', 'parent_lost', 'crash', 'unknown'],
@@ -120,11 +122,13 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
     action: ['switch_model', 'install_transcription', 'change_material', 'example'],
     choice: ['background', 'quit'],
   }
+  const TEMPLATE_KEYS = new Set(['template', 'requested_template', 'from_template', 'to_template', 'recommended', 'recommended_template'])
+  const TEMPLATE_SLUG = /^[a-z][a-z0-9_-]{1,31}$/
   for (const [key, allowed] of Object.entries(enums)) {
     let raw: unknown = input[key]
     if (key === 'os') raw = canonOs(raw)
     if (key === 'outcome') raw = canonOutcome(raw)
-    if (typeof raw === 'string' && allowed.includes(raw)) out[key] = raw
+    if (typeof raw === 'string' && (allowed.includes(raw) || (TEMPLATE_KEYS.has(key) && TEMPLATE_SLUG.test(raw)))) out[key] = raw
   }
   for (const key of ['outro_applied', 'brand_outro_enabled', 'reused_content_profile', 'has_crop_track', 'has_manual_adjustment', 'auto_frame_retained', 'tags_enabled', 'packaging_fallback', 'burned_captions', 'subtitle_enabled', 'has_subtitle', 'blocked', 'goal_content', 'goal_highlight', 'goal_promo', 'allow_visual_screening', 'scheduled', 'is_recommended', 'accepted_recommendation', 'is_first_success_device', ...['requested', 'succeeded', 'failed'].flatMap(p => ['content', 'highlight', 'promo'].map(g => `${p}_${g}`))]) {
     if (typeof input[key] === 'boolean') out[key] = input[key] as boolean
@@ -151,6 +155,12 @@ export function safeStudioProperties(value: Record<string, unknown> | null = {})
   const codes = causes(input.secondary_error_codes), upstreams = causes(input.secondary_upstream_error_types)
   if (codes) out.secondary_error_codes = codes.slice(0, 3).map(c => typeof c === 'string' && ERROR_CODE.test(c) ? c : 'unknown').join(',')
   if (upstreams) out.secondary_upstream_error_types = upstreams.slice(0, 3).map(c => typeof c === 'string' && enums.upstream_error_type.includes(c) ? c : '').join(',')
+  const ISSUE_TAGS = ['text_overlap', 'cover_text', 'bad_crop', 'bad_selection', 'audio_sync']
+  const rawTags = causes(input.issue_tags)
+  if (rawTags) {
+    const validTags = ISSUE_TAGS.filter(tag => rawTags.includes(tag))
+    if (validTags.length) out.issue_tags = validTags.join(',')
+  }
   if (typeof input.model === 'string' && /^[\w.\-:/]{1,64}$/.test(input.model) && !input.model.toLowerCase().includes('sk-') && !input.model.includes('://')) out.model = input.model
   if (typeof input.base_url_host === 'string' && (input.base_url_host === 'local' || /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$/.test(input.base_url_host))) out.base_url_host = input.base_url_host
   for (const key of ['flow_id', 'operation_id', 'artifact_id', 'attempt_id', 'retry_of']) {
@@ -192,7 +202,7 @@ export interface TaskSnapshot {
 }
 
 export interface StudioSnapshot {
-  material_origin?: 'sample' | 'user' | 'unknown'
+  material_origin?: 'sample' | 'user' | 'obs' | 'unknown'
   example_version?: number
   attempts?: AttemptReceipt[]
   analysis_history?: { run_id: string; plan?: StudioSnapshot['plan']; analysis: StudioSnapshot['analysis'] }[]

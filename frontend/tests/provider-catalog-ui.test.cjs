@@ -5,6 +5,14 @@ const path = require('path')
 const React = require('react')
 const { loadTs } = require('./load-ts.cjs')
 
+function loadDetail(mocks) {
+  return loadTs('ProviderDetail.tsx', {
+    './CustomRequestOptions': { default: () => null },
+    ...mocks,
+    react: { ...React, useRef: current => ({ current }), ...(mocks.react || {}) },
+  }).default
+}
+
 function flatten(node) {
   if (node == null || typeof node === 'boolean') return []
   if (Array.isArray(node)) return node.flatMap(flatten)
@@ -51,7 +59,7 @@ test('catalog renders recommended / popular / local and keeps more collapsed', (
   const cards = nodes.filter(node => node.props && node.props['data-provider-id'])
   const recommended = nodes.find(node => node.props && node.props['data-provider-group'] === 'recommended')
   const recommendedIds = flatten(recommended).filter(node => node.props && node.props['data-provider-id']).map(node => node.props['data-provider-id'])
-  assert.deepEqual(recommendedIds, ['apimart', 'api88', 'infistar', 'deepseek', 'dashscope'])
+  assert.deepEqual(recommendedIds, ['deepseek', 'dashscope', 'apimart'])
   assert.ok(cards.some(node => node.props['data-provider-id'] === 'api88'))
   assert.ok(cards.some(node => node.props['data-provider-id'] === 'deepseek'))
   assert.ok(cards.some(node => node.props['data-provider-id'] === 'whisper'))
@@ -66,7 +74,7 @@ test('catalog renders recommended / popular / local and keeps more collapsed', (
   const deepseek = cards.find(node => node.props['data-provider-id'] === 'deepseek')
   assert.match(textOf(deepseek), /settings\.providers\.configure/)
   const api88 = cards.find(node => node.props['data-provider-id'] === 'api88')
-  assert.match(textOf(api88), /settings\.providers\.one_click/)
+  assert.match(textOf(api88), /settings\.providers\.configure/)
   deepseek.props.onClick()
   assert.deepEqual(opened, ['deepseek'])
   assert.ok(flatten(deepseek).some(node => node.props && node.props['data-success-tier'] === 'high'))
@@ -81,7 +89,7 @@ test('catalog renders recommended / popular / local and keeps more collapsed', (
   assert.equal(recommendedIds.includes('openai'), false)
 })
 
-test('saved custom gateways appear as a repair entry', () => {
+test('custom gateways are editable without a repair warning', () => {
   const tree = Catalog({
     settings: {
       ...settings,
@@ -97,7 +105,7 @@ test('saved custom gateways appear as a repair entry', () => {
   assert.ok(nodes.some(node => node.props && node.props['data-provider-group'] === 'custom'))
   const card = nodes.find(node => node.props && node.props['data-provider-id'] === 'custom:gw')
   assert.ok(card)
-  assert.match(textOf(card), /settings\.providers\.repair_custom/)
+  assert.match(textOf(card), /编辑/)
 })
 
 test('whisper is not marked available until the local model is ready', () => {
@@ -140,7 +148,7 @@ test('catalog shows both ready local ASR engines while cloud transcription is se
 })
 
 test('detail only shows a successful status for verified connections or ready local ASR', () => {
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
     '../../i18n': i18n, '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -149,7 +157,7 @@ test('detail only shows a successful status for verified connections or ready lo
     './EndpointProviderSetup': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
+  })
   const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
   for (const id of ['deepseek', 'ollama']) {
     for (const validation_status of ['unchecked', 'failed', 'ok']) {
@@ -187,7 +195,7 @@ test('search and capability filter show unconnected more-group providers', () =>
 })
 
 test('detail shows a configure form for an unconnected preset without writing a connection', () => {
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
     '../../i18n': i18n,
     '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
@@ -202,7 +210,7 @@ test('detail shows a configure form for an unconnected preset without writing a 
     './EndpointProviderSetup': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
+  })
   const ensured = []
   const tree = Detail({
     preset: {
@@ -262,11 +270,14 @@ test('overview uses DefaultModels and drops legacy CurrentAnalysis / transcripti
   }
   const m = { settings: value, lists: {}, busy: {}, listErrors: {}, lastTrialByConnection: {}, keyHints: {}, update: () => {}, save: async () => ({}), load: async () => {} }
   const Page = loadTs('AIModelSettings.tsx', {
+    './ModelSettingsLeaveGuard': { default: () => null },
+    './CustomRequestOptions': { default: props => React.createElement('request-options', props) },
     './AddCustomProviderDialog': { default: () => null },
     react: { ...React, useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}], useEffect: () => {}, useRef: initial => ({ current: initial }) },
     'react-i18next': { useTranslation: () => {} },
     antd: { Select: () => null, Switch: () => null },
     '../../i18n': i18n,
+    '../../analytics/flags': { useFlag: () => true },
     '../../ui': { ...ui, Section: () => null, Segmented: () => null },
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -325,6 +336,8 @@ for (const requestedProvider of ['deepseek', 'custom:ds']) {
       update: () => {}, save: async () => ({}),
     }
     const Page = loadTs('AIModelSettings.tsx', {
+    './ModelSettingsLeaveGuard': { default: () => null },
+    './CustomRequestOptions': { default: props => React.createElement('request-options', props) },
       './AddCustomProviderDialog': { default: () => null },
       react: {
         ...React,
@@ -337,6 +350,7 @@ for (const requestedProvider of ['deepseek', 'custom:ds']) {
       'react-i18next': { useTranslation: () => {} },
       antd: { Select: () => null, Switch: () => null },
       '../../i18n': i18n,
+      '../../analytics/flags': { useFlag: () => true },
       '../../ui': { ...ui, Section: () => null, Segmented: () => null },
       '../../utils/externalLinks': { openExternalLink: () => {} },
       '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -355,6 +369,8 @@ for (const requestedProvider of ['deepseek', 'custom:ds']) {
     const nodes = flatten(Page({ requestedSection: 'model', requestedProvider }))
     if (requestedProvider.startsWith('custom:')) {
       assert.ok(nodes.some(node => node.props?.['data-connect-kind'] === 'compatible'))
+      assert.equal(nodes.filter(node => node.type === 'request-options').length, 1)
+      assert.equal(nodes.find(node => node.type === 'request-options').props.value.id, 'ds')
     } else {
       assert.ok(nodes.some(node => node.props?.['data-detail'] === 'deepseek' || node.props?.['data-provider-id'] === 'deepseek'))
     }
@@ -362,7 +378,8 @@ for (const requestedProvider of ['deepseek', 'custom:ds']) {
 }
 
 test('provider detail uses two-column connect/models layout without analysis ModelPicker', () => {
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
+    react: { useState: initial => [initial, () => {}] },
     '../../i18n': i18n, '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -370,7 +387,7 @@ test('provider detail uses two-column connect/models layout without analysis Mod
     './EndpointProviderSetup': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
+  })
   const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
   const tree = Detail({
     preset: view.catalogPreset('deepseek'),
@@ -408,7 +425,7 @@ test('locked catalog detail shows editable 接口地址 and 测试连接', () =>
   assert.ok(openai && openai.locked && openai.base_url)
   const edits = []
   const tests = []
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
     '../../i18n': i18n, '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -419,7 +436,7 @@ test('locked catalog detail shows editable 接口地址 and 测试连接', () =>
     './ModelPicker': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
+  })
   const detail = Detail({
     preset: openai,
     m: {
@@ -442,10 +459,82 @@ test('locked catalog detail shows editable 接口地址 and 测试连接', () =>
   assert.equal(tests[0].draft.base_url, openai.base_url)
 })
 
+for (const [presetId, address, legacy] of [
+  ['openai', 'https://api.openai.com/v', false],
+  ['openai', 'https://api.openai.com/proxy/v1', true],
+  ['openrouter', 'https://my-gateway.example/v1', false],
+]) {
+  test(`editing ${legacy ? 'a legacy' : 'a new'} ${presetId} connection retains its address across renders (#636)`, () => {
+    const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
+    const logic = loadTs('modelSettingsLogic.ts', { '../../i18n': i18n })
+    const preset = view.catalogPreset(presetId)
+    const tracked = { current: undefined }
+    const probes = []
+    const configured = []
+    const m = {
+      settings: { ...settings, connections: legacy ? [{ ...logic.newConnection(presetId, 'legacy'), base_url: '', has_key: true }] : [] },
+      lists: {}, busy: {}, listErrors: {}, lastTrialByConnection: {}, keyHints: {}, saving: false, testing: false,
+      ensureCatalogProvider(id, patch) {
+        const result = view.ensureCatalogConnection(this.settings, preset)
+        this.settings = logic.editConnection(result.settings, result.connection.id, patch)
+        return result.connection.id
+      },
+      editConnection(connection, patch) {
+        this.settings = logic.editConnection(this.settings, connection.id, patch)
+      },
+      configureProvider(connection) { configured.push([connection.id, connection.base_url]) },
+      testCatalogProvider(id, connection, kind) { probes.push([connection.id, connection.base_url, kind]) },
+    }
+    const Detail = loadTs('ProviderDetail.tsx', {
+      './CustomRequestOptions': { default: () => null },
+      react: { ...React, useRef: () => tracked },
+      '../../i18n': i18n, '../../ui': ui,
+      '../../utils/externalLinks': { openExternalLink: () => {} },
+      '../../components/SpeechRecognitionConfig': { default: () => null },
+      './ProviderFields': { default: ({ connection, onEdit }) => React.createElement('input', {
+        value: connection.base_url, onChange: value => onEdit({ base_url: value }),
+      }) },
+      './SenseVoiceConfig': { default: () => null },
+      './TrialRunPanel': { default: () => null },
+    }).default
+    const render = () => flatten(Detail({ preset, m, onBack: () => {} }))
+    const field = () => render().find(node => node.type === 'input')
+    assert.equal(field().props.value, preset.base_url)
+    assert.equal(m.settings.connections.length, legacy ? 1 : 0)
+    if (legacy) assert.equal(render().find(node => node.type === 'button' && textOf(node) === '快速测试').props.disabled, false)
+    field().props.onChange(address)
+    assert.equal(field().props.value, address)
+    const connectionId = m.settings.connections[0].id
+    field().props.onChange('')
+    assert.equal(field().props.value, '')
+    assert.equal(render().find(node => node.type === 'button' && textOf(node) === '快速测试').props.disabled, true)
+    field().props.onChange('https://gateway.example/first/v1')
+    field().props.onChange(address)
+    m.editConnection(m.settings.connections[0], { api_key: 'test-only' })
+    const enableBtn = render().find(node => node.type === 'button' && textOf(node) === '测试并启用')
+    assert.equal(enableBtn.props.disabled, false)
+    enableBtn.props.onClick()
+    for (const label of ['快速测试', '试跑一段']) {
+      const button = render().find(node => node.type === 'button' && textOf(node) === label)
+      assert.equal(button.props.disabled, false)
+      button.props.onClick()
+    }
+    assert.deepEqual(configured, [[connectionId, address]])
+    assert.deepEqual(probes, [[connectionId, address, 'quick'], [connectionId, address, 'trial']])
+    const saved = logic.forSave(m.settings)
+    assert.equal(saved.connections.length, 1)
+    assert.equal(saved.connections[0].id, connectionId)
+    assert.equal(saved.connections[0].base_url, address)
+    const custom = view.unmatchedCompatibleConnections(logic.prepareLoaded(saved))
+    assert.equal(custom.length, 1)
+    assert.equal(custom[0].id, connectionId)
+  })
+}
+
 
 test('all endpoint-only catalog cards open an address entry flow without binding a default', () => {
   const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
     '../../i18n': i18n, '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -458,7 +547,7 @@ test('all endpoint-only catalog cards open an address entry flow without binding
     './ModelPicker': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
+  })
   for (const preset of view.catalogProviders().filter(row => !row.base_url && row.protocol !== 'local')) {
     const opened = []
     const tree = Catalog({ settings, query: preset.id, filter: 'all', moreOpen: true,
@@ -530,7 +619,7 @@ test('R6 transient validation shows an existing hint without marking credentials
 
 test('sponsor detail keeps only essentials: key, address, one-click, test, models', () => {
   const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
-  const Detail = loadTs('ProviderDetail.tsx', {
+  const Detail = loadDetail({
     '../../i18n': i18n, '../../ui': ui,
     '../../utils/externalLinks': { openExternalLink: () => {} },
     '../../components/SpeechRecognitionConfig': { default: () => null },
@@ -542,8 +631,9 @@ test('sponsor detail keeps only essentials: key, address, one-click, test, model
     './ModelPicker': { default: () => null },
     './SenseVoiceConfig': { default: () => null },
     './TrialRunPanel': { default: () => null },
-  }).default
-  for (const id of ['api88', 'infistar', 'apimart']) {
+  })
+  assert.equal(view.catalogPreset('api88').sponsor, undefined)
+  for (const id of ['apimart']) {
     const preset = view.catalogPreset(id)
     assert.ok(preset?.sponsor)
     const tree = Detail({
@@ -559,5 +649,248 @@ test('sponsor detail keeps only essentials: key, address, one-click, test, model
     assert.ok(flatten(tree).some(n => n.props?.['aria-label'] === '接口地址'))
     assert.ok(flatten(tree).some(n => n.props?.['aria-label'] === 'API 密钥'))
     assert.ok(flatten(tree).some(n => n.type === 'button' && /one_click|一键获取/.test(textOf(n))))
+  }
+})
+
+test('leaving the key field to save does not invalidate the model list or repeat a key edit', () => {
+  const Fields = loadTs('ProviderFields.tsx', {
+    react: { ...React, useState: () => [false, () => {}] },
+    antd: { Input: Object.assign(() => null, { Password: 'password' }), Select: 'select' },
+    '../../i18n': i18n, '../../ui': ui, '../../utils/externalLinks': {}, '../../analytics/events': {},
+  }).default
+  const connection = { id: 'account', provider: 'dashscope', base_url: '', has_key: true }
+  const edits = []
+  const field = () => flatten(Fields({
+    connection, hideProvider: true, placement: 'settings_model',
+    onEdit: patch => { edits.push(patch.api_key); Object.assign(connection, patch) },
+  })).find(node => node.type === 'password').props
+  const event = value => ({ target: { value } })
+  field().onBlur(event(''))
+  field().onChange(event(' example-key '))
+  field().onBlur(event('example-key'))
+  field().onBlur(event('autofilled-key'))
+  field().onChange(event(''))
+  assert.deepEqual(edits, ['example-key', 'autofilled-key', undefined])
+})
+
+test('pasting an OpenRouter key into its compatible connection stays in the field (#621)', () => {
+  const watch = loadTs('keyGuideWatch.ts', {
+    '../../utils/desktopMode': {}, './keyGuideBus': { publishOffer() {} },
+  })
+  watch.setKeyGuideTargets([{ id: 'openrouter', hosts: ['openrouter.ai'] }])
+  const Fields = loadTs('ProviderFields.tsx', {
+    react: { ...React, useState: () => [false, () => {}] },
+    antd: { Input: Object.assign(() => null, { Password: 'password' }), Select: 'select' },
+    '../../i18n': i18n, '../../ui': ui, '../../utils/externalLinks': {}, '../../analytics/events': {},
+    './keyGuideWatch': watch,
+  }).default
+  for (const [base_url, intercept] of [['https://openrouter.ai/api/v1', false], ['https://other.example/v1', true]]) {
+    const connection = { id: 'gateway', name: 'Gateway', provider: 'compatible', base_url }
+    const tree = Fields({ connection, hideProvider: true, placement: 'settings_model', onEdit() {} })
+    const input = flatten(tree).find(node => node.type === 'password')
+    let prevented = false
+    input.props.onPaste({ clipboardData: { getData: () => 'sk-or-v1-fixture-only-abcdefghijklmnopqrstuvwxyz' }, preventDefault() { prevented = true } })
+    assert.equal(prevented, intercept)
+  }
+})
+
+test('custom gateway cards show an unsaved badge while pending save and clear it once saved', () => {
+  const view = loadTs('providerCatalogView.ts', { '../../i18n': i18n })
+  const saved = {
+    ...settings,
+    saved: true,
+    connections: [{
+      id: 'gw-saved', name: 'Saved Gateway', provider: 'compatible',
+      base_url: 'https://saved.example/v1', api_key: '', has_key: true,
+      image_api: 'auto', image_base_url: '', base_url_source: 'user',
+    }],
+  }
+  const current = {
+    ...saved,
+    connections: [
+      saved.connections[0],
+      {
+        id: 'gw-draft', name: 'Pending Gateway', provider: 'compatible',
+        base_url: 'https://pending.example/v1', api_key: '', has_key: false,
+        image_api: 'auto', image_base_url: '', base_url_source: 'user',
+      },
+    ],
+  }
+
+  const unsavedTree = Catalog({
+    settings: current, query: '', filter: 'all', moreOpen: false, selectedId: null,
+    unsavedConnectionIds: view.unsavedConnectionIds(current, saved),
+    onQuery: () => {}, onFilter: () => {}, onToggleMore: () => {}, onOpen: () => {},
+  })
+  const unsavedNodes = flatten(unsavedTree)
+  const savedCard = unsavedNodes.find(node => node.props?.['data-provider-id'] === 'custom:gw-saved')
+  const draftCard = unsavedNodes.find(node => node.props?.['data-provider-id'] === 'custom:gw-draft')
+  assert.equal(savedCard.props['data-unsaved'], undefined)
+  assert.doesNotMatch(textOf(savedCard), /有未保存的更改/)
+  assert.equal(draftCard.props['data-unsaved'], '1')
+  assert.match(textOf(draftCard), /有未保存的更改/)
+
+  const afterSaveTree = Catalog({
+    settings: current, query: '', filter: 'all', moreOpen: false, selectedId: null,
+    unsavedConnectionIds: view.unsavedConnectionIds(current, current),
+    onQuery: () => {}, onFilter: () => {}, onToggleMore: () => {}, onOpen: () => {},
+  })
+  const afterSaveCard = flatten(afterSaveTree).find(node => node.props?.['data-provider-id'] === 'custom:gw-draft')
+  assert.equal(afterSaveCard.props['data-unsaved'], undefined)
+  assert.doesNotMatch(textOf(afterSaveCard), /有未保存的更改/)
+})
+
+test('dynamic providers omit the generic sponsor badge and show only clean offer copy when provided', () => {
+  const promoState = loadTs('sponsorPromoState.ts')
+  const presetsMod = loadTs('providerPresets.ts', { './sponsorPromoState': promoState })
+  const scopedView = loadTs('providerCatalogView.ts', {
+    '../../i18n': i18n,
+    './providerPresets': presetsMod,
+    './sponsorPromoState': promoState,
+  })
+  const Catalog = loadTs('ProviderCatalog.tsx', {
+    '../../i18n': i18n,
+    '../../ui': ui,
+    './sponsorPromoState': promoState,
+    './providerCatalogView': scopedView,
+  }).default
+  const Detail = loadDetail({
+    '../../i18n': i18n,
+    '../../ui': ui,
+    '../../utils/externalLinks': { openExternalLink: () => {} },
+    '../../components/SpeechRecognitionConfig': { default: () => null },
+    './ProviderFields': { default: () => React.createElement('div', { 'data-fields': true }) },
+    './ModelPicker': { default: () => null },
+    './SenseVoiceConfig': { default: () => null },
+    './TrialRunPanel': { default: () => null },
+    './sponsorPromoState': promoState,
+    './providerPresets': presetsMod,
+    './providerCatalogView': scopedView,
+  })
+  promoState.setPromoLocale('en')
+  promoState.writePromoSnapshot({
+    source: 'cache',
+    choices: ['apimart', 'shengsuanyun', 'aimlapi', 'other'],
+    defaultChoice: 'apimart',
+    statuses: { apimart: 'healthy', shengsuanyun: 'healthy', aimlapi: 'healthy' },
+    notices: {},
+    registerUrls: {
+      apimart: 'https://go.apimart.ai/tw-autoclip',
+      shengsuanyun: 'https://www.shengsuanyun.com/?from=AutoClip',
+      aimlapi: 'https://aimlapi.com/?ref=kris',
+    },
+    providers: [
+      {
+        id: 'shengsuanyun',
+        name: { en: 'SSY Cloud', zh: '胜算云' },
+        baseUrl: 'https://router.shengsuanyun.com/api/v1',
+        registerUrl: 'https://www.shengsuanyun.com/?from=AutoClip',
+        docsUrl: 'https://console.shengsuanyun.com/user/overview',
+        placeholder: 'sk-…',
+        capabilities: ['language', 'image'],
+        group: 'recommended',
+        offer: { en: '¥5 free credit', zh: '注册送 5 元额度' },
+        hint: { en: 'Sign up via AutoClip link for ¥5 free credit.', zh: '通过 AutoClip 链接注册送 5 元额度。' },
+      },
+      {
+        id: 'aimlapi',
+        name: { en: 'AI/ML API', zh: 'AI/ML API' },
+        baseUrl: 'https://api.aimlapi.com/v1',
+        registerUrl: 'https://aimlapi.com/?ref=kris',
+        docsUrl: 'https://docs.aimlapi.com/',
+        placeholder: 'API key',
+        capabilities: ['language', 'image'],
+        group: 'recommended',
+        hint: { en: '300+ models with one key.', zh: '聚合 300+ 模型。' },
+      },
+    ],
+  })
+  try {
+    const tree = Catalog({
+      settings, query: '', filter: 'all', moreOpen: false, selectedId: null,
+      onQuery: () => {}, onFilter: () => {}, onToggleMore: () => {}, onOpen: () => {},
+    })
+    const nodes = flatten(tree)
+    const ssyCard = nodes.find(node => node.props?.['data-provider-id'] === 'shengsuanyun')
+    const aimlCard = nodes.find(node => node.props?.['data-provider-id'] === 'aimlapi')
+    assert.ok(ssyCard && aimlCard)
+    assert.match(textOf(ssyCard), /¥5 free credit/)
+    assert.doesNotMatch(textOf(ssyCard), /settings\.providers\.badge\.sponsor/)
+    assert.doesNotMatch(textOf(aimlCard), /settings\.providers\.badge\.sponsor/)
+
+    const ssyDetail = Detail({
+      preset: presetsMod.getProvider('shengsuanyun', 'en'),
+      m: { settings, lists: {}, busy: {}, listErrors: {}, lastTrialByConnection: {}, keyHints: {}, ensureCatalogProvider: () => {}, editConnection: () => {} },
+      onBack: () => {},
+    })
+    assert.match(textOf(ssyDetail), /¥5 free credit/)
+    assert.match(textOf(ssyDetail), /Sign up via AutoClip link for ¥5 free credit/)
+    assert.doesNotMatch(textOf(ssyDetail), /settings\.providers\.badge\.sponsor/)
+
+    const aimlDetail = Detail({
+      preset: presetsMod.getProvider('aimlapi', 'en'),
+      m: { settings, lists: {}, busy: {}, listErrors: {}, lastTrialByConnection: {}, keyHints: {}, ensureCatalogProvider: () => {}, editConnection: () => {} },
+      onBack: () => {},
+    })
+    assert.doesNotMatch(textOf(aimlDetail), /settings\.providers\.badge\.sponsor/)
+    assert.match(textOf(aimlDetail), /300\+ models with one key/)
+
+    // Cloud-configurable badges override default badges on both built-in and dynamic providers
+    promoState.writePromoSnapshot({
+      source: 'cache',
+      choices: ['apimart', 'cometapi', 'shengsuanyun', 'aimlapi', 'other'],
+      defaultChoice: 'apimart',
+      statuses: { apimart: 'healthy', cometapi: 'healthy', shengsuanyun: 'healthy', aimlapi: 'healthy' },
+      notices: {},
+      badges: {
+        apimart: '',
+        cometapi: { en: 'Sponsor', zh: '赞助' },
+        shengsuanyun: { en: 'Free ¥5 credit', zh: '注册送 5 元额度' },
+        aimlapi: { en: 'Partner', zh: '合作通道' },
+      },
+      registerUrls: {
+        apimart: 'https://go.apimart.ai/tw-autoclip',
+        cometapi: 'https://www.cometapi.com/?ref=kris',
+        shengsuanyun: 'https://www.shengsuanyun.com/?from=AutoClip',
+        aimlapi: 'https://aimlapi.com/?ref=kris',
+      },
+      providers: [
+        {
+          id: 'shengsuanyun',
+          name: { en: 'SSY Cloud', zh: '胜算云' },
+          baseUrl: 'https://router.shengsuanyun.com/api/v1',
+          registerUrl: 'https://www.shengsuanyun.com/?from=AutoClip',
+          docsUrl: 'https://console.shengsuanyun.com/user/overview',
+          placeholder: 'sk-…',
+          capabilities: ['language', 'image'],
+          group: 'recommended',
+        },
+        {
+          id: 'aimlapi',
+          name: { en: 'AI/ML API', zh: 'AI/ML API' },
+          baseUrl: 'https://api.aimlapi.com/v1',
+          registerUrl: 'https://aimlapi.com/?ref=kris',
+          docsUrl: 'https://docs.aimlapi.com/',
+          placeholder: 'API key',
+          capabilities: ['language', 'image'],
+          group: 'recommended',
+        },
+      ],
+    })
+    const overrideNodes = flatten(Catalog({
+      settings, query: '', filter: 'all', moreOpen: false, selectedId: null,
+      onQuery: () => {}, onFilter: () => {}, onToggleMore: () => {}, onOpen: () => {},
+    }))
+    const apimartHidden = overrideNodes.find(node => node.props?.['data-provider-id'] === 'apimart')
+    const cometSponsor = overrideNodes.find(node => node.props?.['data-provider-id'] === 'cometapi')
+    const ssyCustom = overrideNodes.find(node => node.props?.['data-provider-id'] === 'shengsuanyun')
+    const aimlCustom = overrideNodes.find(node => node.props?.['data-provider-id'] === 'aimlapi')
+    assert.doesNotMatch(textOf(apimartHidden), /推荐/)
+    assert.match(textOf(cometSponsor), /Sponsor/)
+    assert.match(textOf(ssyCustom), /Free ¥5 credit/)
+    assert.match(textOf(aimlCustom), /Partner/)
+  } finally {
+    promoState.setPromoLocale(null)
+    promoState.writePromoSnapshot(null)
   }
 })

@@ -13,6 +13,8 @@ import {
 } from './providerAccess'
 import { offerPastedKey } from './keyGuideWatch'
 import { collapseSpaces, normalizeProviderBaseUrl } from './providerUrl'
+import { NEUTRAL_PROVIDER_COPY, isTrustedSponsorId, promotionAllowsUpsell, promotionRegisterUrl } from './sponsorPromoState'
+import { rechargeTarget } from '../studio/failureAction'
 
 const ENDPOINT_ERRORS = new Set(['bad_endpoint', 'connection', 'timeout'])
 const KEY_ERRORS = new Set(['invalid_key', 'insufficient_quota', 'permission_denied'])
@@ -39,7 +41,7 @@ export default function ProviderFields({ connection, ariaPrefix = '', hideProvid
   const picker = !hideProvider && <Row wide label={t('提供商')} hint={preset?.hint || t('国内直连、国际服务和本机免费模型都可以选；不确定就从「推荐」开始。')}>
     <Select aria-label={label(t('提供商'))} value={key} placeholder={t('选择一家 AI 服务')} showSearch optionFilterProp="search" style={{ width: '100%' }} options={providerPickerOptions()}
       onChange={onChoose}
-      optionRender={option => { const p = PROVIDERS[option.value as ProviderKey]; return <span>{p.name}{p.sponsor && <small style={{ marginLeft: 8, color: 'var(--sub)', fontWeight: 400 }}>{t('赞助')} · {p.sponsor.offer}</small>}</span> }} />
+      optionRender={option => { const p = PROVIDERS[option.value as ProviderKey]; const upsell = p.sponsor && promotionAllowsUpsell(p.sponsor.id); return <span>{p.name}{upsell && <small style={{ marginLeft: 8, color: 'var(--sub)', fontWeight: 400 }}>{t('赞助')} · {p.sponsor!.offer}</small>}</span> }} />
   </Row>
   if (!connection) return <>{picker}</>
   const failed = connection.validation_status === 'failed'
@@ -50,7 +52,12 @@ export default function ProviderFields({ connection, ariaPrefix = '', hideProvid
   const showHint = liveHint && liveHint !== key
   const shownError = (urlInfo?.warnings.includes('console_host') && 'console_host') || ((failed || transient) && errorType) || ''
   const keyLink = sponsorKeyLink(key)
+  const editKey = (value: string) => {
+    const next = value.trim()
+    if (next !== (connection.api_key ?? '')) onEdit({ api_key: next || (connection.has_key ? undefined : '') })
+  }
   const addressEditable = canEditAddress(key)
+  const officialHostsOnly = key === 'deepseek' || key === 'gemini' || key === 'api88' || key === 'infistar'
   return <>
     {picker}
     {!preset?.local && (sharedKey && !editShared
@@ -60,11 +67,11 @@ export default function ProviderFields({ connection, ariaPrefix = '', hideProvid
         </Row>
       : <Row wide label={t('API 密钥')} hint={
           preset?.sponsor
-            ? undefined
+            ? (promotionAllowsUpsell(preset.sponsor.id) ? undefined : t(NEUTRAL_PROVIDER_COPY))
             : preset?.keyUrl
               ? <>{t('在官网创建后粘贴到这里。')} <a className="ac-link" href={preset.keyUrl} onClick={e => { e.preventDefault(); openExternalLink(preset.keyUrl) }}>{t('获取 API Key')} ↗</a>
                 {keyLink && keyLink.href !== preset.keyUrl && <> · <a className="ac-link" href={keyLink.href} onClick={e => { e.preventDefault(); openExternalLink(keyLink.href) }}>{keyLink.label} ↗</a></>}
-                {preset.referralUrl && <> · <a className="ac-link" data-author-referral="1" href={preset.referralUrl} onClick={e => { e.preventDefault(); openExternalLink(preset.referralUrl!) }}>{t('作者推荐链接')} ↗</a></>}</>
+                {preset.referralUrl && <> · <a className="ac-link" data-author-referral="1" href={preset.referralUrl} onClick={e => { e.preventDefault(); trackSponsorLinkOpened({ sponsor: key || connection.provider, target: 'referral', placement }); openExternalLink(preset.referralUrl!) }}>{t('作者推荐链接')} ↗</a></>}</>
               : t('自建服务可留空')
         }>
           <Input.Password aria-label={label(t('API 密钥'))} autoComplete="new-password" value={connection.api_key ?? ''}
@@ -72,27 +79,38 @@ export default function ProviderFields({ connection, ariaPrefix = '', hideProvid
             placeholder={connection.has_key ? t('已保存；留空则不改') : preset?.placeholder || 'sk-…'}
             onPaste={event => {
               const text = event.clipboardData?.getData('text') || ''
-              if (text && offerPastedKey(text, key || connection.provider)) event.preventDefault()
+              if (text && offerPastedKey(text, key || connection.provider, connection.base_url)) event.preventDefault()
             }}
-            onChange={e => onEdit({ api_key: e.target.value.trim() || (connection.has_key ? undefined : '') })}
-            onBlur={e => onEdit({ api_key: e.target.value.trim() || (connection.has_key ? undefined : '') })} />
-          {preset?.sponsor && (
-            <span className="ac-sponsor-inline" data-sponsor={preset.sponsor.id}>
+            onChange={e => editKey(e.target.value)}
+            onBlur={e => editKey(e.target.value)} />
+          {connection.has_key && connection.api_key_masked && !connection.api_key && (
+            <span className="ac-hint" data-testid="masked-api-key">{t('当前已保存密钥：{{masked}}', { masked: connection.api_key_masked })}</span>
+          )}
+          {(() => {
+            const promo = isTrustedSponsorId(connection.provider) ? connection.provider : null
+            const href = promo ? promotionRegisterUrl(promo, preset?.sponsor?.registerUrl || '') : null
+            if (!promo || !href) return null
+            return (
+            <span className="ac-sponsor-inline" data-sponsor={promo}>
               <Btn
                 size="sm"
                 className="ac-btn--pill"
                 onClick={() => {
-                  trackSponsorLinkOpened({ sponsor: preset.sponsor!.id, target: 'register', placement })
-                  openExternalLink(preset.sponsor!.registerUrl)
+                  const next = promotionRegisterUrl(promo, preset?.sponsor?.registerUrl || '')
+                  if (!next) return
+                  trackSponsorLinkOpened({ sponsor: promo, target: 'register', placement })
+                  openExternalLink(next)
                 }}
               >
                 {t('settings.providers.one_click')}<span aria-hidden>↗</span>
               </Btn>
             </span>
-          )}
+            )
+          })()}
         </Row>)}
     {addressEditable && <Row wide label={t('接口地址')} hint={[
-      preset?.local ? t('本机服务用默认地址即可。')
+      officialHostsOnly ? t('此服务商使用官方接口。第三方地址请在「添加服务商」中配置。')
+        : preset?.local ? t('本机服务用默认地址即可。')
         : connection.base_url ? t('已填默认，可改。')
         : t('请填写，一般以 /v1 结尾。'),
       contextHintFor(key, connection.base_url),
@@ -107,9 +125,23 @@ export default function ProviderFields({ connection, ariaPrefix = '', hideProvid
           if (url !== connection.base_url) onEdit({ base_url: url })
         }} />
     </Row>}
-    {showHint && <p className="ac-note">{keyHintCopy(liveHint)}</p>}
+    {showHint && <p className="ac-note">
+      {keyHintCopy(liveHint)}
+      {liveHint !== 'compatible' && liveHint in PROVIDERS && (
+        <> <button type="button" className="ac-link-button" data-testid="switch-hinted-provider" onClick={() => onChoose(liveHint)}>{t('切换到 {{name}}', { name: PROVIDERS[liveHint].short })}</button></>
+      )}
+    </p>}
     {shownError && <p className={transient ? 'ac-note' : 'ac-note ac-note--error'} role={transient ? 'status' : 'alert'}>{validationCopy(shownError)}</p>}
-    {failed && keyLink && KEY_ERRORS.has(errorType) && <p className="ac-note">
+    {failed && errorType === 'insufficient_quota' && placement === 'home_setup' && (() => {
+      const target = rechargeTarget(key)
+      if (!target) return null
+      return (
+        <p className="ac-note">
+          <a className="ac-link" data-testid="provider-fields-quota-recharge" href={target.url} onClick={e => { e.preventDefault(); openExternalLink(target.url) }}>{t('去充值')} ↗</a>
+        </p>
+      )
+    })()}
+    {failed && keyLink && KEY_ERRORS.has(errorType) && errorType !== 'insufficient_quota' && <p className="ac-note">
       <a className="ac-link" href={keyLink.href} onClick={e => { e.preventDefault(); openExternalLink(keyLink.href) }}>{keyLink.label} ↗</a>
     </p>}
   </>

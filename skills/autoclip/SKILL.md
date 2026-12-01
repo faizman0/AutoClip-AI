@@ -10,7 +10,7 @@ description: >-
 
 AutoClip 在本机把一条素材做成可发布的成片。产物和桌面应用共用数据目录，桌面首页能看到同一个项目。
 
-先调用 `get_version`（或 `autoclip --version`）读取当前安装的版本。版本号来自安装包，不要和文档里的数字核对。
+先调用 `get_version`（或 `autoclip --version`）读取当前安装的版本。版本号来自安装包，不要和文档里的数字核对。首次在当前机器运行或遇到报错时，先调用 `check_environment` 确认本机 `ffmpeg`、`ffprobe` 与模型配置就绪（注意：装好 Skill 只是给 Agent 教用法，不等于本机已安装运行依赖）。
 
 ## 什么时候用
 
@@ -60,22 +60,23 @@ autoclip outputs PROJECT_ID --export-kits
 
 ## 示例 2：选剪辑风格
 
-风格 id 有五个：`editorial`（杂志风）、`street`（街头快剪）、`news`（新闻）、`cinema`（电影）、`classic`（经典）。竖版版式 `portrait_style`（`auto` / `interview` / `podcast`）只改竖版布局，不代替剪辑风格。`template` / `--template` 只在 `mcp_v2_tools` 打开时接受。不支持的值返回 `invalid_input`。
+内置风格有五个：`editorial`（杂志风）、`street`（街头快剪）、`news`（新闻）、`cinema`（电影）、`classic`（经典）；除此之外，AutoClip 还支持云端热更新目录中的 **29+ 款动态模版**（含 `solo_magenta`、`cinema_letterbox`、`red_list_hook`、`impact_red`、`editorial_serif`、`garden_vlog`、`stats_kpi`、`editorial_pairing`、`sticker_steps`、`red_white_kinetic`、`dynamic_word_shout`、`yellow_sans_hook`、`verdict_meter`、`split_headline_pop`、`magazine_issue` 等纯代码模版，以及 5 款本地 3 层 ONNX 景深模版 `depth_billboard`、`depth_zen`、`depth_chapter_num`、`depth_neon_glow`、`depth_card_peek`）。竖版版式 `portrait_style`（`auto` / `interview` / `podcast`）只改竖版布局，不代替剪辑风格。`template` / `--template` 只在 `mcp_v2_tools` 打开时接受。不支持或未安装的 id 返回 `invalid_input`。
 
-1. 如果工具列表里有 `list_styles`，先调用它，把 id 和名称给用户选。没有 list_styles 就不要传 template。
-2. 用户选定后，MCP 在 `start_quick_output` 上传 `template`。命令行用 `--template`。开关关闭时不要传；不传则按经典制作。注意：桌面导入页默认是杂志风，但 CLI / MCP 不传时默认经典；用户想要和桌面一样的效果，就显式传 `editorial`。
+1. 如果工具列表里有 `list_styles`，先调用它获取本机已安装及可用的全部风格 id 和名称给用户选。没有 list_styles 就不要传 template。
+2. 用户选定后，MCP 在 `start_quick_output` 上传 `template`。命令行用 `--template`。开关关闭时不要传；不传则按经典制作。注意：桌面导入页默认是杂志风，但 CLI / MCP 不传时默认经典；用户想要和桌面一样的效果，就显式传 `editorial` 或具体已安装的目录模版 id（如 `solo_magenta`、`depth_billboard`）。
 3. 以返回结果里的风格为准。`template` 是实际用的风格，`requested_template` 是请求值。`pkg_templates_v1` 关闭时，即使请求了杂志风或街头快剪，实际风格也是 `classic`。
-4. 其余步骤与示例 1 相同：轮询到终态，再 `export_kits=true`。
+4. 如果用户给了一条参考爆款视频并希望「克隆成全新的 AutoClip 模版」，改用 `skills/template-cloner/SKILL.md` 完成抽帧拆解、校验并一键热装到本机，再回到这里出片。
+5. 其余步骤与示例 1 相同：轮询到终态，再 `export_kits=true`。
 
 ```bash
-autoclip produce talk.mp4 --template street --platform douyin --json
+autoclip produce talk.mp4 --template solo_magenta --platform youtube_shorts --json
 ```
 
 ```json
 {"source":"/absolute/path/talk.mp4","platforms":["douyin"],"template":"editorial"}
 ```
 
-不要发明 `magazine` 或其他 id，也不要额外加风格参数。那些留到后续版本。
+不要凭空发明 `list_styles` 中不存在的 id，也不要额外加未声明的风格参数。
 
 ## 示例 3：批量
 
@@ -87,6 +88,34 @@ autoclip produce talk.mp4 --template street --platform douyin --json
 4. 再提交下一条。全部结束后做一张表：来源、`project_id`、状态、发布包路径。失败的单独列出，不要为了补齐而重跑已经成功的条目。
 
 没有「一次传入多条 source」的参数。不要自造 `sources` 数组。
+
+## 示例 4：零 API Key 模式（复用当前 Claude Code / Codex / Cursor 订阅额度）
+
+当用户没有配置 `AUTOCLIP_API_KEY`（桌面端也未配模型），但正在 Claude Code / Codex CLI / Cursor / DeepSeek Harness 等带自有订阅额度的 Agent 里使用时，走两步零模型调用链路：
+
+1. 调用 `prepare_media(source=...)`（或命令行 `autoclip ingest <source>`）——零 LLM 调用，本地完成下载与转写，返回 `project_id`、`srt_path` 与 `transcript_preview`。
+2. 由你（当前宿主 Agent）直接阅读字幕，规划好每条切片的 `start`、`end`、`title`、`hook`、`cover_title`、`caption`、`tags`。
+3. 调用 `render_from_plan(project_id=..., clips=[...], platforms=[...], template=...)`（或 `autoclip render <project_id> --plan plan.json`）——零 LLM 调用，使用 AutoClip 全套本地模板/3D 景深引擎、字幕烧录与本地封面排版直接输出成片和 ZIP 发布包。
+
+## 示例 5：OBS 游戏录屏高光切片（一句话开箱即用）
+
+当用户说「帮我扫描昨晚 3 小时的 OBS 录屏，找出所有团灭和尖叫的片段，加上高亮情绪字幕，导出 5 条竖屏 Shorts」时：
+
+1. 调用 `list_recordings(since_hours=24, limit=10)`（或传入用户指定的 `directory`）只读扫描本机 OBS 录屏目录，找到最新录屏的绝对路径。
+2. 调用 `list_styles` 确认可用风格，优先选高对比情绪字幕风格（如 `street`、`streamer_pip`、`streamer_split`）。
+3. 调用 `start_quick_output`，传入：
+   - `source`：录屏绝对路径
+   - `platforms`：`["youtube_shorts"]`（或用户指定的平台）
+   - `goal`：`"highlight"`（启用游戏/视觉高光引擎）
+   - `replay_source`：`"obs"`
+   - `max_clips`：`5`（硬性限制导出条数，支持 1–20）
+   - `portrait_layout`：`"crop"`（满屏人脸/主体追踪）或 `"blur"`（模糊背景）
+   - `template`：选定的情绪字幕模板
+   - `instruction`：用户的具体高光偏好（如「找出所有团灭和尖叫的片段，突出情绪关键词」）
+   - 可选：对于 3 小时以上的超长无字幕录屏，可传 `start_sec` 与 `end_sec` 先切目标时间窗口。
+4. 按 `poll_after_sec` 轮询 `get_quick_output_status`，终态后带 `export_kits=true` 交付全部成片、封面、文案与 ZIP 路径。
+
+更多一键复制的一句话 Prompt 配方与内置 MCP Prompt（`/clip_obs_gaming_highlights`、`/clip_podcast_to_shorts`、`/clip_zero_api_key`、`/clone_viral_style`、`/batch_repurpose_folder`）见 [references/recipes.md](references/recipes.md)。
 
 ## 平台
 

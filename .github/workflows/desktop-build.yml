@@ -11,6 +11,11 @@ name: Desktop Build
 #                   in src-tauri/tauri.windows.conf.json)
 # Both share scripts/lib/desktop_build_common.sh.
 #
+# Packaging starts after the candidate identity gate and runs beside the full
+# source, SenseVoice, and Whisper checks. Those checks still have to succeed
+# before internal-provenance or a pre-release. A platform QA marker is only a
+# per-platform handoff: it is not release-ready and cannot satisfy the final gate.
+#
 # Triggers:
 #   - workflow_dispatch: build on demand (pick platforms)
 #   - push tags v*:      build + attach the artifacts to a GitHub Release
@@ -26,6 +31,14 @@ on:
         description: "Build Windows x64 installer"
         type: boolean
         default: true
+      windows_signing_policy:
+        description: "SignPath Windows signing policy (workflow_dispatch only; tagged releases always use release-signing)"
+        type: choice
+        default: test-signing
+        options:
+          - test-signing
+          - release-signing
+          - unsigned
   push:
     tags:
       - 'v*'
@@ -111,24 +124,55 @@ jobs:
   whisper-runtime:
     uses: ./.github/workflows/issue-recovery.yml
 
+  # scripts/ci_guards.py is the single guard entry point. Packaging waits for
+  # this job so a deterministic tree failure does not start the macOS or
+  # Windows toolchains. The same command still runs inside source-quality,
+  # and the final gate still requires that full suite.
+  ci-guards:
+    name: ci-guards
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run CI guards before packaging
+        run: python scripts/ci_guards.py
+
   build-macos-arm64:
-    needs: [candidate-gate, source-quality, sensevoice-runtime, whisper-runtime]
+    needs: [candidate-gate, ci-guards]
     if: github.event_name == 'push' || inputs.build_macos
-    runs-on: macos-14  # Apple Silicon runner
+    runs-on: macos-15  # pinned Apple Silicon (arm64) runner
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Read pinned desktop toolchain
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/desktop_pins.sh
+          load_desktop_pins "$PWD"
+          {
+            echo "rust=$RUST_TOOLCHAIN"
+            echo "node=$NODE_VERSION"
+            echo "tauri_cli=$TAURI_CLI_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: ${{ steps.pins.outputs.node }}
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: ${{ steps.pins.outputs.rust }}
           targets: aarch64-apple-darwin
 
       - name: Check Sentry upload credentials
@@ -141,6 +185,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-on-failure: false
+          cache-bin: false
+
+      - name: Remove restored installers from the Rust cache
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
 
       - name: Cache portable Python + ffmpeg downloads
         uses: actions/cache@v4
@@ -148,13 +198,23 @@ jobs:
           path: |
             build/pbs-cache
             build/ffmpeg-cache
-          key: desktop-downloads-macos-${{ hashFiles('scripts/build_macos_arm.sh', 'scripts/lib/desktop_build_common.sh', 'scripts/lib/ffmpeg_pin.sh', 'scripts/ffmpeg-macos-arm64.env') }}
+          key: desktop-download-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/lib/desktop_download_pins.env', 'scripts/ffmpeg-macos-arm64.env') }}
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --locked --version "^2.0"
+      - name: Cache pinned Tauri CLI
+        uses: actions/cache@v4
+        with:
+          path: build/tool-cache/tauri-cli
+          key: desktop-tool-tauri-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.tauri_cli }}
+
+      - name: Install pinned Tauri CLI
+        shell: bash
+        run: bash scripts/install_tauri_cli.sh
 
       - name: Build desktop app (PBS route)
         env:
+          AUTOCLIP_TWITCH_CLIENT_ID: ${{ vars.AUTOCLIP_TWITCH_CLIENT_ID }}
+          AUTOCLIP_YOUTUBE_CLIENT_ID: ${{ vars.AUTOCLIP_YOUTUBE_CLIENT_ID }}
+          AUTOCLIP_YOUTUBE_CLIENT_SECRET: ${{ secrets.AUTOCLIP_YOUTUBE_DESKTOP_CLIENT_SECRET }}
           # PostHog analytics. The phc_ key is a public client key (it ships in
           # the frontend bundle anyway), but we keep it in repo Secrets so it's
           # easy to rotate and not hard-coded. Set this secret in
@@ -184,6 +244,19 @@ jobs:
           "$RESOURCES/python/bin/python3" -B scripts/verify_sensevoice.py --resources "$RESOURCES" --report "$RUNNER_TEMP/macos-sensevoice-installed.json"
           codesign --verify --deep --strict "$APP"
 
+      - name: Record macOS platform QA marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="src-tauri/resources/python/bin/python3"
+          test -x "$PY"
+          PYTHONDONTWRITEBYTECODE=1 "$PY" -B scripts/platform_qa_ready.py \
+            --platform macos-arm64 \
+            --commit "$GITHUB_SHA" \
+            --build-run-id "$GITHUB_RUN_ID" \
+            --assets src-tauri/target/release/bundle/macos \
+            --output platform-qa-ready.json
+
       - name: Preserve installed macOS ASR evidence
         uses: actions/upload-artifact@v4
         if: always()
@@ -202,8 +275,21 @@ jobs:
             src-tauri/target/release/bundle/macos/*.sig
           retention-days: 30
 
+      - name: Upload macOS platform QA marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-qa-ready-macos-arm64
+          path: platform-qa-ready.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Keep shipped bundles out of the Rust cache
+        if: always()
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
+
   build-windows-x64:
-    needs: [candidate-gate, source-quality, sensevoice-runtime, whisper-runtime]
+    needs: [candidate-gate, ci-guards]
     if: github.event_name == 'push' || inputs.build_windows
     runs-on: windows-latest
     defaults:
@@ -222,16 +308,30 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Read pinned desktop toolchain
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/desktop_pins.sh
+          load_desktop_pins "$PWD"
+          {
+            echo "rust=$RUST_TOOLCHAIN"
+            echo "node=$NODE_VERSION"
+            echo "tauri_cli=$TAURI_CLI_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: ${{ steps.pins.outputs.node }}
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: ${{ steps.pins.outputs.rust }}
           targets: x86_64-pc-windows-msvc
 
       - name: Check Sentry upload credentials
@@ -244,6 +344,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-on-failure: false
+          cache-bin: false
+
+      - name: Remove restored installers from the Rust cache
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
 
       - name: Cache portable Python + ffmpeg downloads
         uses: actions/cache@v4
@@ -251,13 +357,71 @@ jobs:
           path: |
             build/pbs-cache
             build/ffmpeg-cache
-          key: desktop-downloads-windows-${{ hashFiles('scripts/build_windows_x64.sh', 'scripts/lib/desktop_build_common.sh', 'scripts/lib/ffmpeg_pin.sh', 'scripts/ffmpeg-win64.env') }}
+          key: desktop-download-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/lib/desktop_download_pins.env', 'scripts/ffmpeg-win64.env') }}
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --locked --version "^2.0"
+      - name: Cache pinned Tauri CLI
+        uses: actions/cache@v4
+        with:
+          path: build/tool-cache/tauri-cli
+          key: desktop-tool-tauri-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.tauri_cli }}
+
+      - name: Install pinned Tauri CLI
+        shell: bash
+        run: bash scripts/install_tauri_cli.sh
+
+      - name: Resolve Windows code signing policy
+        id: signpath_policy
+        shell: bash
+        env:
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' && 'true' || 'false' }}
+          ENABLE_RELEASE_SIGNING: ${{ vars.ENABLE_SIGNPATH_RELEASE_SIGNING == 'true' && 'true' || 'false' }}
+          INPUT_POLICY: ${{ inputs.windows_signing_policy }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            POLICY="release-signing"
+            REQUIRE_VALID="true"
+            if [ "$ENABLE_RELEASE_SIGNING" != "true" ]; then
+              ENABLED="false"
+            elif [ "$HAS_SIGNPATH_TOKEN" != "true" ]; then
+              if [ "${GITHUB_REPOSITORY:-}" = "zhouxiaoka/autoclip" ]; then
+                echo "ERROR: SIGNPATH_API_TOKEN is required when ENABLE_SIGNPATH_RELEASE_SIGNING=true on tagged Windows release builds" >&2
+                exit 1
+              fi
+              ENABLED="false"
+            else
+              ENABLED="true"
+            fi
+          else
+            POLICY="${INPUT_POLICY:-test-signing}"
+            case "$POLICY" in
+              unsigned)
+                REQUIRE_VALID="false"
+                ENABLED="false"
+                ;;
+              test-signing)
+                REQUIRE_VALID="false"
+                ENABLED="$HAS_SIGNPATH_TOKEN"
+                ;;
+              release-signing)
+                REQUIRE_VALID="true"
+                ENABLED="$HAS_SIGNPATH_TOKEN"
+                ;;
+              *) echo "ERROR: unsupported windows_signing_policy: $POLICY" >&2; exit 1 ;;
+            esac
+          fi
+          {
+            echo "enabled=$ENABLED"
+            echo "policy=$POLICY"
+            echo "require_valid=$REQUIRE_VALID"
+          } >> "$GITHUB_OUTPUT"
+          echo "Windows SignPath signing: enabled=$ENABLED policy=$POLICY require_valid=$REQUIRE_VALID release_flag=$ENABLE_RELEASE_SIGNING"
 
       - name: Build desktop app (PBS route)
         env:
+          AUTOCLIP_TWITCH_CLIENT_ID: ${{ vars.AUTOCLIP_TWITCH_CLIENT_ID }}
+          AUTOCLIP_YOUTUBE_CLIENT_ID: ${{ vars.AUTOCLIP_YOUTUBE_CLIENT_ID }}
+          AUTOCLIP_YOUTUBE_CLIENT_SECRET: ${{ secrets.AUTOCLIP_YOUTUBE_DESKTOP_CLIENT_SECRET }}
           # cargo inherits this. Rust option_env! passes the same key the frontend build uses.
           VITE_PUBLIC_POSTHOG_KEY: ${{ secrets.VITE_PUBLIC_POSTHOG_KEY }}
           VITE_PUBLIC_POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || 'https://us.i.posthog.com' }}
@@ -267,16 +431,135 @@ jobs:
           SENTRY_UPLOAD_SOURCEMAPS: ${{ secrets.VITE_PUBLIC_SENTRY_DSN != '' && 'true' || 'false' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AUTOCLIP_WINDOWS_SKIP_BUNDLE: ${{ steps.signpath_policy.outputs.enabled == 'true' && '1' || '0' }}
         run: bash scripts/build_windows_x64.sh
 
-      - name: Upload installer artifact
+      - name: Upload unsigned Windows app binary for SignPath
+        id: upload_unsigned_app
+        if: steps.signpath_policy.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: autoclip-desktop-windows-x64
-          path: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/nsis/*.sig
-          retention-days: 30
+          name: unsigned-windows-app-exe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: src-tauri/target/release/autoclip-desktop.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows app binary via SignPath
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '65a43232-a570-414e-a1c4-3995cd3754e9'
+          project-slug: 'autoclip'
+          artifact-configuration-slug: 'initial'
+          signing-policy-slug: ${{ steps.signpath_policy.outputs.policy }}
+          github-artifact-id: ${{ steps.upload_unsigned_app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '1800'
+          output-artifact-directory: build/signpath-signed-app
+
+      - name: Apply and verify signed Windows app binary
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          REQUIRE_VALID: ${{ steps.signpath_policy.outputs.require_valid }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = Join-Path (Get-Location) 'build/signpath-signed-app/autoclip-desktop.exe'
+          $target = Join-Path (Get-Location) 'src-tauri/target/release/autoclip-desktop.exe'
+          if (-not (Test-Path -LiteralPath $signed -PathType Leaf)) {
+            throw "Signed app binary not found: $signed"
+          }
+          Copy-Item -LiteralPath $signed -Destination $target -Force
+          Remove-Item -LiteralPath 'build/signpath-signed-app' -Recurse -Force
+          if ($env:REQUIRE_VALID -eq 'true') {
+            ./scripts/verify_windows_authenticode.ps1 -Path $target -RequireValid
+          } else {
+            ./scripts/verify_windows_authenticode.ps1 -Path $target
+          }
+
+      - name: Bundle signed Windows app into NSIS installer
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        shell: bash
+        env:
+          REQUIRE_VALID: ${{ steps.signpath_policy.outputs.require_valid }}
+        run: |
+          set -euo pipefail
+          (cd src-tauri && cargo tauri bundle --bundles nsis)
+          if [ "$REQUIRE_VALID" = "true" ]; then
+            pwsh -NoProfile -File scripts/verify_windows_authenticode.ps1 -Path src-tauri/target/release/autoclip-desktop.exe -RequireValid
+          else
+            pwsh -NoProfile -File scripts/verify_windows_authenticode.ps1 -Path src-tauri/target/release/autoclip-desktop.exe
+          fi
+
+      - name: Upload unsigned Windows installer for SignPath
+        id: upload_unsigned_installer
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-installer-exe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows installer via SignPath
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '65a43232-a570-414e-a1c4-3995cd3754e9'
+          project-slug: 'autoclip'
+          artifact-configuration-slug: 'initial'
+          signing-policy-slug: ${{ steps.signpath_policy.outputs.policy }}
+          github-artifact-id: ${{ steps.upload_unsigned_installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '1800'
+          output-artifact-directory: build/signpath-signed-installer
+
+      - name: Apply and verify signed Windows installer
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          REQUIRE_VALID: ${{ steps.signpath_policy.outputs.require_valid }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedDir = Join-Path (Get-Location) 'build/signpath-signed-installer'
+          $nsisDir = Join-Path (Get-Location) 'src-tauri/target/release/bundle/nsis'
+          $signedExes = @(Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter '*-setup.exe')
+          if ($signedExes.Count -ne 1) {
+            throw "Expected exactly 1 signed *-setup.exe under $signedDir, found $($signedExes.Count)"
+          }
+          $origExes = @(Get-ChildItem -LiteralPath $nsisDir -File -Filter '*-setup.exe')
+          if ($origExes.Count -ne 1) {
+            throw "Expected exactly 1 unsigned *-setup.exe under $nsisDir, found $($origExes.Count)"
+          }
+          if ($signedExes[0].Name -cne $origExes[0].Name) {
+            throw "Signed installer name '$($signedExes[0].Name)' does not match built installer '$($origExes[0].Name)'"
+          }
+          Copy-Item -LiteralPath $signedExes[0].FullName -Destination $origExes[0].FullName -Force
+          Remove-Item -LiteralPath $signedDir -Recurse -Force
+          Remove-Item -Path (Join-Path $nsisDir '*.sig') -Force -ErrorAction SilentlyContinue
+          if ($env:REQUIRE_VALID -eq 'true') {
+            ./scripts/verify_windows_authenticode.ps1 -Path $origExes[0].FullName -RequireValid
+          } else {
+            ./scripts/verify_windows_authenticode.ps1 -Path $origExes[0].FullName
+          }
+
+      - name: Sign Windows updater artifact after Authenticode signing
+        if: steps.signpath_policy.outputs.enabled == 'true'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          source scripts/lib/sign_updater.sh
+          INSTALLER="$(ls src-tauri/target/release/bundle/nsis/*-setup.exe 2>/dev/null | head -1)"
+          if [ -z "$INSTALLER" ]; then
+            echo "ERROR: signed NSIS installer not found" >&2
+            exit 1
+          fi
+          sign_updater_artifact "$INSTALLER"
 
       # E9: per-run exe sha256 so the Windows acceptance machine can verify what it installs,
       # on every Windows build (the full internal-desktop-provenance needs macOS + dispatch).
@@ -322,6 +605,41 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Record Windows platform QA marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="src-tauri/resources/python/python.exe"
+          test -x "$PY"
+          PYTHONDONTWRITEBYTECODE=1 "$PY" -B scripts/platform_qa_ready.py \
+            --platform windows-x64 \
+            --commit "$GITHUB_SHA" \
+            --build-run-id "$GITHUB_RUN_ID" \
+            --assets src-tauri/target/release/bundle/nsis \
+            --output platform-qa-ready.json
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoclip-desktop-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sig
+          retention-days: 30
+
+      - name: Upload Windows platform QA marker
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-qa-ready-windows-x64
+          path: platform-qa-ready.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Keep shipped bundles out of the Rust cache
+        if: always()
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle build/signpath-signed-app build/signpath-signed-installer
+
   # 没有 Windows 真机时的替代冒烟：在干净的 windows-latest 上装上一个正式版，
   # 模拟旧版后端残留锁住 _asyncio.pyd，再静默覆盖安装本次构建，然后用安装目录里的 Python
   # 跑后端 / ffmpeg / 来源守卫。界面和真实链接下载仍需人工或用户验证，见 RELEASE_CHECKLIST.md。
@@ -363,8 +681,8 @@ jobs:
 
   # Bind untagged installers to their source/run without creating a Release.
   internal-provenance:
-    if: github.event_name == 'workflow_dispatch' && needs.build-macos-arm64.result == 'success' && needs.build-windows-x64.result == 'success' && needs.smoke-windows-x64.result == 'success' && needs.provider-e2e.result == 'success'
-    needs: [build-macos-arm64, build-windows-x64, smoke-windows-x64, provider-e2e]
+    if: github.event_name == 'workflow_dispatch' && needs.candidate-gate.result == 'success' && needs.ci-guards.result == 'success' && needs.source-quality.result == 'success' && needs.sensevoice-runtime.result == 'success' && needs.whisper-runtime.result == 'success' && needs.provider-e2e.result == 'success' && needs.build-macos-arm64.result == 'success' && needs.build-windows-x64.result == 'success' && needs.smoke-windows-x64.result == 'success'
+    needs: [candidate-gate, ci-guards, source-quality, sensevoice-runtime, whisper-runtime, provider-e2e, build-macos-arm64, build-windows-x64, smoke-windows-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -388,8 +706,8 @@ jobs:
 
   # Publish only after both platforms succeed; never advertise a partial release.
   release:
-    if: startsWith(github.ref, 'refs/tags/v') && needs.build-macos-arm64.result == 'success' && needs.build-windows-x64.result == 'success' && needs.smoke-windows-x64.result == 'success' && needs.provider-e2e.result == 'success'
-    needs: [build-macos-arm64, build-windows-x64, smoke-windows-x64, provider-e2e]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.candidate-gate.result == 'success' && needs.ci-guards.result == 'success' && needs.source-quality.result == 'success' && needs.sensevoice-runtime.result == 'success' && needs.whisper-runtime.result == 'success' && needs.provider-e2e.result == 'success' && needs.build-macos-arm64.result == 'success' && needs.build-windows-x64.result == 'success' && needs.smoke-windows-x64.result == 'success'
+    needs: [candidate-gate, ci-guards, source-quality, sensevoice-runtime, whisper-runtime, provider-e2e, build-macos-arm64, build-windows-x64, smoke-windows-x64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -447,7 +765,7 @@ jobs:
       - name: Bind final release assets to this source and build run
         run: |
           python3 scripts/release_acceptance.py provenance --tag "$GITHUB_REF_NAME" \
-            --commit "$(git rev-parse HEAD)" --build-run-id "$GITHUB_RUN_ID" --assets dist
+            --commit "$GITHUB_SHA" --build-run-id "$GITHUB_RUN_ID" --assets dist
 
       - name: Create / update GitHub Release (pre-release)
         uses: softprops/action-gh-release@v2

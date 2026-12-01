@@ -21,10 +21,20 @@ import dataclasses
 import json
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
-from .quality import DurationProfile, profile_from_srt, refine_timeline, save_profile, save_report, select_clips, to_seconds, to_srt_time
+from backend.core.failure_attribution import ModelResponseInvalid
+from backend.core.job_budget import JobDurationExceeded, clip_job_read_timeout, promote_if_budget_spent
+from backend.core.llm_retry import backoff_seconds, classify_for_retry
+from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted, checkpoint
+
+from .quality import (
+    DurationProfile, SHORT_MIN_CLIP_SEC, profile_from_srt, refine_timeline,
+    save_profile, save_report, select_clips, to_seconds, to_srt_time,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,20 +131,48 @@ def windows(rows: list[dict[str, Any]], size: WindowSize = CLOUD_WINDOW) -> list
     return out
 
 
+def _parse_row_index(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r'-?\d+(?:\.0+)?', text):
+            return int(float(text))
+    return None
+
+
+def _window_is_cjk(rows: list[dict[str, Any]], first: int, last: int) -> bool:
+    span = max(1, last - first + 1)
+    cjk_rows = sum(1 for i in range(first, last + 1) if CJK.search(str(rows[i].get('text') or '')))
+    return cjk_rows * 4 >= span
+
+
 def _parse(raw: Any, first: int, last: int, rows, profile: DurationProfile) -> list[dict[str, Any]]:
     items = (raw or {}).get('clips') if isinstance(raw, dict) else raw
     if not isinstance(items, list):
         raise ValueError('response has no clips list')
+    min_allowed = min(profile.min_clip_sec * 0.5, 20.0) if profile.min_clip_sec >= 20 else profile.min_clip_sec * 0.5
     clips = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        start, end = item.get('start'), item.get('end')
+        start = _parse_row_index(item.get('start') if 'start' in item else (item.get('start_row') if 'start_row' in item else item.get('start_line')))
+        end = _parse_row_index(item.get('end') if 'end' in item else (item.get('end_row') if 'end_row' in item else item.get('end_line')))
         title = re.sub(r'[*_`#]+', '', str(item.get('title') or '')).strip()
-        if not (isinstance(start, int) and isinstance(end, int)) or not first <= start <= end <= last or not title:
+        if start is None or end is None or not title:
+            continue
+        if first - 2 <= start < first:
+            start = first
+        if last < end <= last + 2:
+            end = last
+        if not first <= start <= end <= last:
             continue
         length = rows[end]['end'] - rows[start]['start']
-        if length < profile.min_clip_sec * 0.5 or length > profile.max_clip_sec * 1.5:
+        if length < min_allowed or length > profile.max_clip_sec * 1.5:
             continue  # refine_timeline adjusts lengths near the limits; far off means the model misread
         try:
             score = max(0.0, min(1.0, float(item.get('score'))))
@@ -144,7 +182,7 @@ def _parse(raw: Any, first: int, last: int, rows, profile: DurationProfile) -> l
                       'reason': str(item.get('reason') or '').strip()[:120], 'score': score})
     if items and not clips:
         raise ValueError('no valid clips in response')
-    if clips and sum(bool(CJK.search(c['title'])) for c in clips) < len(clips) / 2:
+    if clips and _window_is_cjk(rows, first, last) and sum(bool(CJK.search(c['title'])) for c in clips) < len(clips) / 2:
         raise ValueError('title 与 reason 必须用中文写')
     return clips
 
@@ -181,6 +219,16 @@ def _platform_rule(platform_min_sec: float | None, platform_min_label: str) -> s
     )
 
 
+def _wait_before_retry(seconds: float, stopped: threading.Event) -> None:
+    """Observe user cancellation and the job cap even during a long Retry-After."""
+    deadline = time.monotonic() + seconds
+    while True:
+        checkpoint()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stopped.wait(min(0.2, remaining)):
+            return
+
+
 def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, metadata_dir: Path | None = None,
                window: WindowSize | None = None, platform_min_sec: float | None = None,
                platform_min_label: str = '') -> list[dict[str, Any]]:
@@ -196,8 +244,11 @@ def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, met
     total = max(rows[-1]['end'] - rows[0]['start'], 1.0)
     window = window or window_size()
     spans = windows(rows, window)
+    stopped = threading.Event()
+    failures: list[Exception] = []
+    failure_lock = threading.Lock()
 
-    def one(span):
+    def run_window(span):
         first, last = span
         share = min(1.0, (rows[last]['end'] - rows[first]['start']) / total)
         count_lo, count_hi = _window_count(profile, share)
@@ -206,14 +257,44 @@ def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, met
                                long_rule=_platform_rule(platform_min_sec, platform_min_label))
         payload = {'rows': '\n'.join(f"{i}|{_clock(rows[i]['start'])}|{rows[i]['text']}" for i in range(first, last + 1))}
         for attempt in range(2):
+            if stopped.is_set():
+                raise failures[0]
+            checkpoint()
             try:
-                return _parse(call(prompt, payload), first, last, rows, profile)
-            except Exception as error:  # noqa: BLE001 - one retry with the reason, then this window is lost
-                logger.warning('Clip finder window %s-%s rejected (attempt %d): %s', first, last, attempt + 1, error)
-                payload = {**payload, 'previous_error': f'上一次返回不合格：{error}。请严格按格式重新返回。'}
+                raw = call(prompt, payload)
+                try:
+                    return _parse(raw, first, last, rows, profile)
+                except ValueError as error:
+                    raise ModelResponseInvalid(str(error)) from error
+            except ModelResponseInvalid:
+                logger.warning('Clip finder window %s-%s has invalid output (attempt %d)', first, last, attempt + 1)
+                payload = {**payload, 'previous_error': '上一次返回不合格。请严格按格式、行号和中文标题要求重新返回。'}
+            except (JobDurationExceeded, JobStopped, ProjectDeleted, ServiceRestarted):
+                raise
+            except Exception as error:
+                # HTTP/transport failures never become format repairs or legacy fallback.
+                # Keep the same error object so redacted request attribution survives.
+                promote_if_budget_spent(error)
+                info, _status, retry_after = classify_for_retry(error)
+                if not info.retryable or attempt == 1:
+                    raise
+                if info.error_type.value == 'rate_limited':
+                    from .concurrency import note_rate_limited
+                    note_rate_limited()
+                _wait_before_retry(clip_job_read_timeout(backoff_seconds(retry_after, attempt)), stopped)
         return None
 
-    results = map_chunks(one, spans)
+    def one(span):
+        try:
+            return run_window(span)
+        except Exception as error:
+            with failure_lock:
+                if not failures:
+                    failures.append(error)
+                stopped.set()
+            raise
+
+    results = map_chunks(one, spans, stop_on_error=True)
     if all(r is None for r in results):
         raise ClipFinderError('模型没有返回可用的片段')
     picked = _dedupe([clip for result in results if result for clip in result], rows)
@@ -225,6 +306,13 @@ def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, met
                       'chunk_index': 0, 'final_score': clip['score'], 'recommend_reason': clip['reason'],
                       'generated_title': clip['title'], 'score_source': 'llm'})
     refined, report = refine_timeline(items, srt_entries, profile)
+    if not refined and items and profile.min_clip_sec > SHORT_MIN_CLIP_SEC:
+        relaxed = dataclasses.replace(profile, min_clip_sec=SHORT_MIN_CLIP_SEC)
+        refined, report = refine_timeline(items, srt_entries, relaxed)
+        if refined:
+            report['relaxed_min_clip_sec'] = SHORT_MIN_CLIP_SEC
+            logger.info('Clip finder relaxed min_clip_sec from %ss to %ss to preserve %d clips',
+                        profile.min_clip_sec, SHORT_MIN_CLIP_SEC, len(refined))
     chosen, selection = select_clips(refined, threshold, profile)
     if metadata_dir is not None:
         metadata_dir = Path(metadata_dir)

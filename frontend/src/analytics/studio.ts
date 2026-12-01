@@ -48,10 +48,16 @@ export function trackDiagnoseAction(action: 'switch_model' | 'install_transcript
   if (typeof safe.action === 'string') captureBusinessEvent('diagnose_action', safe)
 }
 
-/** ASR readiness at import probe and submit. Enums and booleans only. */
+/** Last emitted ASR state. Repeated probes of the same state are not another check. */
+let lastAsrReadiness = ''
+
+/** ASR readiness when the allowlisted state changes. Enums and booleans only. */
 export function trackAsrReadiness(properties: Record<string, unknown>) {
   const props = safeStudioProperties(properties)
   props.success_rate_schema_version = 1
+  const signature = JSON.stringify([props.provider, props.code, props.has_subtitle, props.blocked])
+  if (signature === lastAsrReadiness) return
+  lastAsrReadiness = signature
   captureBusinessEvent('asr_readiness_checked', props)
 }
 
@@ -76,6 +82,23 @@ export function trackTemplatePreviewFailed(properties: Record<string, unknown>) 
 
 export function trackTemplateRestore(properties: Record<string, unknown>) {
   captureBusinessEvent('studio_template_restore_recommended', safeStudioProperties(properties))
+}
+
+/** AI Style Cloner lifecycle events: enums and counts only; URLs, filenames and free-text instructions never leave the app. */
+export function trackTemplateCloneStarted(properties: Record<string, unknown>) {
+  captureBusinessEvent('studio_template_clone_started', safeStudioProperties(properties))
+}
+
+export function trackTemplateCloneCompleted(properties: Record<string, unknown>) {
+  captureBusinessEvent('studio_template_clone_completed', safeStudioProperties(properties))
+}
+
+export function trackTemplateCloneRefined(properties: Record<string, unknown>) {
+  captureBusinessEvent('studio_template_clone_refined', safeStudioProperties(properties))
+}
+
+export function trackTemplateCloneSaved(properties: Record<string, unknown>) {
+  captureBusinessEvent('studio_template_clone_saved', safeStudioProperties(properties))
 }
 
 /** New import events stay quiet until the caller confirms a real flag assignment. */
@@ -104,12 +127,27 @@ export function trackLegacyEntry(properties: Record<string, unknown>, assigned: 
 export type VariantProperties = { strategy_id?: string; template?: string; packaging_style?: string; framing?: string; artifact_type?: 'video' | 'publish_kit' | 'combined' | 'cover_3x4'; outro_applied?: boolean; recommended_template?: string; accepted_recommendation?: boolean }
 
 /** Share intent only: which enum target, never the caption, title or link text. */
-export function trackOutputShare(projectId: string, properties: { share_target: 'copy_caption' | 'use_case_discussion' | 'copy_and_save' } & VariantProperties) {
+export function trackOutputShare(projectId: string, properties: { share_target: 'copy_caption' | 'use_case_discussion' | 'copy_and_save' | 'github_star' } & VariantProperties) {
   captureBusinessEvent('studio_output_shared', safeStudioProperties({ ...workflow.context(projectId), ...properties }))
 }
 
-/** Anonymous three-level rating; free text is never collected. */
-export function trackOutputRating(projectId: string, properties: { output_rating: 'ready' | 'needs_edit' | 'unusable' } & VariantProperties) {
+/** First play of a rendered output video on a result card; enum properties only. */
+export function trackOutputPlayed(projectId: string, properties: VariantProperties = {}) {
+  captureBusinessEvent('studio_output_played', safeStudioProperties({ ...workflow.context(projectId), ...properties }))
+}
+
+export const OUTPUT_ISSUE_TAGS = ['text_overlap', 'cover_text', 'bad_crop', 'bad_selection', 'audio_sync'] as const
+export type OutputIssueTag = (typeof OUTPUT_ISSUE_TAGS)[number]
+
+/** Anonymous rating and optional allowlisted bad-case tags; free text never enters PostHog. */
+export function trackOutputRating(
+  projectId: string,
+  properties: {
+    output_rating: 'ready' | 'needs_edit' | 'unusable'
+    rating_trigger?: 'card_dislike' | 'post_download'
+    issue_tags?: readonly OutputIssueTag[]
+  } & VariantProperties,
+) {
   captureBusinessEvent('studio_output_rated', safeStudioProperties({ ...workflow.context(projectId), ...properties }))
 }
 
@@ -137,7 +175,8 @@ export async function observeStudioDownload<T>(action: () => Promise<T>, project
 }
 
 export function studioImportProperties(body: FormData): Record<string, unknown> {
-  let source_type = 'file'
+  const obsCaptureId = body.get?.('obs_capture_id')
+  let source_type = obsCaptureId ? 'obs' : body.get?.('twitch_video_id') ? 'twitch' : 'file'
   const url = body.get?.('url')
   if (typeof url === 'string' && url) {
     source_type = 'other_url'
@@ -147,13 +186,16 @@ export function studioImportProperties(body: FormData): Record<string, unknown> 
       else if (host === 'b23.tv' || host === 'bilibili.com' || host.endsWith('.bilibili.com')) source_type = 'bilibili'
     } catch { /* invalid input remains an enum; URL is never captured */ }
   }
+  const replayRaw = body.get?.('replay_source')
+  const replay_source = typeof replayRaw === 'string' && replayRaw ? replayRaw : undefined
+  const material_origin = obsCaptureId ? 'obs' : 'user'
   const supplied = body.get?.('flow_id')
   const flow_id = typeof supplied === 'string' && /^t-[a-z0-9-]{10,100}$/.test(supplied) ? supplied : telemetryId()
   const chosen = body.get?.('html_template')
-  const template = chosen === 'editorial' || chosen === 'street' || chosen === 'news' || chosen === 'cinema' || chosen === 'classic' ? chosen : undefined
+  const template = typeof chosen === 'string' && (chosen === 'classic' || /^[a-z][a-z0-9_-]{1,31}$/.test(chosen)) ? chosen : undefined
   const recommendedRaw = body.get?.('recommended_template')
   const recommended_template = recommendedRaw === 'editorial' || recommendedRaw === 'street' || recommendedRaw === 'classic' ? recommendedRaw : undefined
-  return { material_origin: 'user', flow_id, source_type, has_subtitle: !!body.get?.('subtitle'), goal: body.get?.('goal'), aspect: body.get?.('aspect') || 'auto', portrait_style: body.get?.('portrait_style') || 'auto', template, recommended_template, accepted_recommendation: template && recommended_template ? template === recommended_template : undefined, platform_count: Array.from(body.entries?.() || []).filter(([key]) => key === 'platforms').length,
+  return { material_origin, flow_id, source_type, replay_source, has_subtitle: !!body.get?.('subtitle'), goal: body.get?.('goal'), aspect: body.get?.('aspect') || 'auto', portrait_style: body.get?.('portrait_style') || 'auto', template, recommended_template, accepted_recommendation: template && recommended_template ? template === recommended_template : undefined, platform_count: Array.from(body.entries?.() || []).filter(([key]) => key === 'platforms').length,
     // Omitted means the backend's saved preference: do not claim it is enabled.
     brand_outro_enabled: body.get?.('brand_outro_enabled') === 'true' ? true : body.get?.('brand_outro_enabled') === 'false' ? false : undefined }
 }

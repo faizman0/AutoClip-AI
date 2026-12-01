@@ -31,22 +31,61 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Bare bearer / basic tokens outside a header
     (re.compile(r"(?i)\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=\-]{6,}"), r"\1 " + REDACTED),
     # - quoted credential values may contain spaces: api_key="prefix x"
-    (re.compile(r"(?i)([\"']?(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|secret[_-]?key|password)[\"']?\s*[:=]\s*)([\"'])(?:\\.|(?!\2)[^\\\r\n])*\2"), r"\1\2" + REDACTED + r"\2"),
+    (re.compile(r"(?i)([\"']?(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|code[_-]?verifier|client[_-]?secret|secret[_-]?key|password)[\"']?\s*[:=]\s*)([\"'])(?:\\.|(?!\2)[^\\\r\n])*\2"), r"\1\2" + REDACTED + r"\2"),
     # key=value / "key": "value" credential fields
-    (re.compile(r"(?i)([\"']?(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|secret[_-]?key|password)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\])[^\s\"',;}&]+"), r"\1" + REDACTED),
+    (re.compile(r"(?i)([\"']?(?:x-goog-api-key|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|code[_-]?verifier|client[_-]?secret|secret[_-]?key|password)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\])[^\s\"',;}&]+"), r"\1" + REDACTED),
     # Pydantic truncates long inputs as input_value='sk-…TAIL'. The sk- pattern
     # stops at the ellipsis and would leave the key tail in logs and 422 bodies.
     (re.compile(r"input_value=.*?(?=,\s*input_type=)", re.DOTALL), "input_value=" + REDACTED),
-    # Well-known key shapes
+    # Well-known key shapes and raw JWTs (OIDC id_token / OAuth bearer JWT)
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"), REDACTED),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), REDACTED),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{10,}"), REDACTED),
+    (re.compile(r"\bAQ\.[0-9A-Za-z_.\-]+"), REDACTED),
     (re.compile(r"\b(?:xai|gsk|fal|r8)_[A-Za-z0-9]{16,}"), REDACTED),
 )
+
+
+_REQUEST_OBJECT = re.compile(r"[\"']?(?:http_headers|extra_body)[\"']?\s*[:=]\s*\{", re.I)
+
+
+def _redact_request_objects(text: str) -> str:
+    # JSON/dict values may contain braces or escaped quotes; do not use a regex
+    # that stops halfway through a credential value.
+    start = 0
+    parts = []
+    while match := _REQUEST_OBJECT.search(text, start):
+        brace = match.end() - 1
+        depth, quote, escaped = 0, None, False
+        end = len(text)
+        for index in range(brace, len(text)):
+            char = text[index]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char in ("'", '"'):
+                quote = char
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                if depth == 0:
+                    end = index + 1
+                    break
+        parts.extend((text[start:brace], REDACTED))
+        start = end
+    parts.append(text[start:])
+    return ''.join(parts)
 
 
 def redact_text(text: str) -> str:
     if not text:
         return text
+    text = _redact_request_objects(text)
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
     return text
@@ -64,8 +103,15 @@ class RedactingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # noqa: BLE001 - bad format args; fall back to raw msg
             message = str(record.msg)
-        record.msg = redact_text(message)
-        record.args = ()
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            # AccessFormatter unpacks the request fields after filters run. Keep
+            # their shape (including the numeric status), but never their secrets.
+            record.msg = redact_text(str(record.msg))
+            record.args = tuple(redact_text(value) if isinstance(value, str) else value
+                                for value in record.args)
+        else:
+            record.msg = redact_text(message)
+            record.args = ()
         if record.exc_info and not record.exc_text:
             record.exc_text = self._formatter.formatException(record.exc_info)
         if record.exc_text:

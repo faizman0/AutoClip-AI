@@ -88,6 +88,7 @@ function render(options = {}) {
     [options.source || 'link', () => {}],
     [options.url === undefined ? 'https://youtube.com/watch?v=video' : options.url, () => {}],
     [null, () => {}],
+    [options.remote, () => {}],
     [options.subtitle || null, () => {}],
     [{ goal: 'auto', language: 'source', aspect: null, duration: null, instruction: '' }, () => {}],
     ['', () => {}],
@@ -106,21 +107,38 @@ function render(options = {}) {
     [{ open: false, durationSec: null, trigger: 'button' }, () => {}],
     [{ open: false, trigger: 'button' }, () => {}],
   ]
+  const storage = options.storage || new Map()
+  const localStorage = {
+    getItem: key => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, val) => storage.set(key, String(val)),
+  }
+  let childMode = false
+  let childVal
+  let childInit = false
+  const childEffects = []
   const { exports, code } = transpile(path.join(__dirname, '../src/features/studio/CreativeImport.tsx'))
   const mocks = {
     'react-i18next': { useTranslation() {} },
     '../../i18n': { t: text => text },
-    react: { useState: () => states[index++], useEffect() {}, useRef: current => ({ current }) },
+    react: {
+      useState: init => {
+        if (!childMode) return states[index++] || [false, () => {}]
+        if (!childInit) { childVal = typeof init === 'function' ? init() : init; childInit = true }
+        return [childVal, next => { childVal = typeof next === 'function' ? next(childVal) : next }]
+      },
+      useEffect: fn => { if (childMode) childEffects.push(fn) },
+      useRef: current => ({ current }),
+    },
     antd: { Select: 'select' },
     'react-router-dom': { useNavigate: () => destination => navigations.push(destination) },
     'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: 'fragment' },
     '../../ui': { Btn: 'button', Segmented: 'segmented', Dialog: 'dialog', StatusDot: 'status' },
-    './PlatformPicker': { default: 'platform-picker' },
+    './LiveReplayPicker': { default: () => null }, './PlatformPicker': { default: 'platform-picker' },
     './UrlPreview': { default: 'url-preview', shouldSuggestFirstWindow: () => false },
     './api': {
       studioApi: {
         import: async body => { calls.push(body); if (options.importError) throw options.importError; return { project_id: 'project-1' } },
-        inspectUrl: async () => ({ title: 't', duration: 60, preview_route: 'platform_subtitle', has_manual_subtitle: true }),
+        inspectUrl: async () => ({ title: 't', duration: 60, preview_route: options.withPlatformSubs ? 'platform_subtitle' : 'local_transcription', has_manual_subtitle: !!options.withPlatformSubs }),
         readiness: async () => { probes.push(1); if (options.probeFails) throw new Error('readiness down'); return options.probeValue === undefined ? value : options.probeValue },
       },
       errorText: realErrorText.errorText,
@@ -148,25 +166,46 @@ function render(options = {}) {
     './browserCookieRecovery': require('./load-ts.cjs').loadTs(path.join(__dirname, '../src/features/studio/browserCookieRecovery.ts')),
     './settingsReturn': { SETTINGS_SAVED_EVENT: 'autoclip:model-settings-saved' },
     './TranscriptionGatePrompt':{default:'transcription-gate'},'./transcriptionRecovery':{isRecoveryCode:c=>['whisper_not_installed','whisper_install_failed','whisper_model_missing','whisper_model_failed','whisper_installing','whisper_model_downloading'].includes(c)},'./useTranscriptionRecovery':{useTranscriptionRecovery:()=>[{phase:'idle',percent:null},{open:(c,m)=>{(globalThis.__recoveryOpened||(globalThis.__recoveryOpened=[])).push(c);installs.push('open:'+c+(m?':'+m:''))},close(){},install:async()=>{installs.push('controller.install')},retry:async()=>{}}]},
-    './studio.css': {},
+    './BatchVideoImport': { default: () => null, batchSession: { items: [] } }, './studio.css': {},
     './quick-output.css': {},
-    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null },
+    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null }, '../settings/OutputBrandingSetting': { OutputBrandingSwitch: () => null },
     './ImportSetupCard': { default: ImportSetupCardMark },
   }
-  runInSandbox(code, { FormData: FormDataMock, exports, require: id => { assert.ok(id in mocks, id); return mocks[id] } })
+  runInSandbox(code, { FormData: FormDataMock, localStorage, exports, require: id => { assert.ok(id in mocks, id); return mocks[id] } })
   const tree = nodes(exports.default({ onImported: async () => {}, blocked: !!options.blocked, onBlocked: () => blocked.push('setup') }))
-  return { tree, calls, navigations, installs, blocked, errors, probes }
+  const renderReplayLabel = (active, reset = false) => {
+    const seg = tree.find(node => node.type === 'segmented')
+    const Label = seg.props.options.find(o => o.value === 'replay').label.type
+    childMode = true
+    if (reset) childInit = false
+    childEffects.length = 0
+    const out = nodes(Label({ active }))
+    for (const fn of childEffects.splice(0)) fn()
+    childMode = false
+    return out
+  }
+  return { tree, calls, navigations, installs, blocked, errors, probes, storage, renderReplayLabel }
 }
 
 function button(tree, label) {
   return tree.find(node => node.type === 'button' && node.props?.children === label)
 }
 
+test('optional vision leaves a configured import ready to generate without a status strip', async () => {
+  const view = render({ report: report({
+    analysis: { ...check(true, 'configured', 'none'), label: 'qwen-plus' },
+    visual: { ...check(true, 'optional', 'none'), label: '未启用' },
+  }) })
+  assert.equal(view.tree.some(node => node.type === 'readiness-line' || node.props?.className === 'studio-readiness'), false)
+  await button(view.tree, '生成成片').props.onClick()
+  assert.equal(view.calls.length, 1)
+})
+
 test('the banner installs whisper and blocks an unready import', async () => {
   const failing = report({
     transcription: check(false, 'whisper_not_installed', 'install_whisper'),
   })
-  const opened = render({ report: failing, blocked: true })
+  const opened = render({ report: failing })
   assert.ok(opened.tree.some(node => node.props?.className === 'studio-readiness'))
   assert.equal(opened.tree.some(node => node.type === ImportSetupCardMark), false)
   await button(opened.tree, '安装 Whisper').props.onClick()
@@ -187,14 +226,15 @@ test('the banner installs whisper and blocks an unready import', async () => {
 })
 
 test('an unconfigured analysis model replaces the import zone and keeps a failed validation on it', () => {
-  for (const code of ['not_configured', 'no_model', 'invalid_connection']) {
-    const view = render({ report: report({ analysis: check(false, code, 'settings_ai') }), blocked: true })
+  assert.equal(readiness.analysisNeedsSetup({ checks: { analysis: { ok: false, code: 'no_model' } } }), false)
+  for (const code of ['not_configured', 'invalid_connection']) {
+    const view = render({ report: report({ analysis: check(false, code, 'settings_ai') }) })
     assert.equal(view.tree.some(node => node.type === ImportSetupCardMark), true, code)
     assert.equal(view.tree.some(node => node.type === 'textarea'), false, code)
     assert.equal(button(view.tree, '生成成片'), undefined, code)
     assert.equal(readiness.analysisNeedsSetup(report({ analysis: check(false, code, 'settings_ai') })), true, code)
   }
-  for (const code of ['validation_failed', 'settings_invalid']) {
+  for (const code of ['validation_failed', 'model_validation_failed', 'settings_invalid']) {
     const view = render({ report: report({ analysis: check(false, code, 'settings_ai') }) })
     assert.equal(view.tree.some(node => node.type === ImportSetupCardMark), false, code)
     assert.ok(button(view.tree, '生成成片'), code)
@@ -214,7 +254,15 @@ test('a failed provider check blocks generation and points at model settings', a
   const view = render({ report: failing })
   assert.ok(view.tree.some(node => node.type === 'status' && String(node.props?.label || '').includes('未通过校验')))
   await button(view.tree, '去设置修改').props.onClick()
-  assert.deepEqual(view.navigations, ['/settings?section=ai'])
+  assert.deepEqual(view.navigations, ['/settings?section=ai&return_import=1'])
+  await button(view.tree, '生成成片').props.onClick()
+  assert.equal(view.calls.length, 0)
+})
+
+test('a failed model check names the selection and offers a model-level repair', async () => {
+  const failing = report({ analysis: { ...check(false, 'model_validation_failed', 'settings_ai'), label: 'qwen4-max' } })
+  const view = render({ report: failing })
+  assert.ok(view.tree.some(node => node.type === 'status' && String(node.props?.label).includes('更换型号')))
   await button(view.tree, '生成成片').props.onClick()
   assert.equal(view.calls.length, 0)
 })
@@ -222,7 +270,7 @@ test('a failed provider check blocks generation and points at model settings', a
 test('vision repair opens the vision settings section', async () => {
   const view = render({ report: report({ visual: check(false, 'not_configured', 'settings_vision') }) })
   await button(view.tree, '视觉设置').props.onClick()
-  assert.deepEqual(view.navigations, ['/settings?section=vision'])
+  assert.deepEqual(view.navigations, ['/settings?section=vision&return_import=1'])
 })
 
 test('B5: failed separate vision validation blocks generation and offers repair', async () => {
@@ -230,7 +278,7 @@ test('B5: failed separate vision validation blocks generation and offers repair'
   assert.equal(readiness.submissionBlock(failing, true, true), 'visual')
   const view = render({ report: failing, subtitle: { name: 'fixture.srt' } })
   await button(view.tree, '视觉设置').props.onClick()
-  assert.deepEqual(view.navigations, ['/settings?section=vision'])
+  assert.deepEqual(view.navigations, ['/settings?section=vision&return_import=1'])
   await button(view.tree, '生成成片').props.onClick()
   assert.equal(view.calls.length, 0)
 })
@@ -241,7 +289,7 @@ test('a text-only vision follow blocks generation with a clear message', async (
   const view = render({ report: failing })
   assert.ok(view.tree.some(node => node.type === 'status' && String(node.props?.label || '').includes('不能看图')))
   await button(view.tree, '视觉设置').props.onClick()
-  assert.deepEqual(view.navigations, ['/settings?section=vision'])
+  assert.deepEqual(view.navigations, ['/settings?section=vision&return_import=1'])
   await button(view.tree, '生成成片').props.onClick()
   assert.equal(view.calls.length, 0)
 })
@@ -306,7 +354,7 @@ test('R19 #115: a re-check that recovers uses the fresh report (blocked by the l
   await button(view.tree, '生成成片').props.onClick()
   assert.equal(view.probes.length, 1)
   assert.equal(view.calls.length, 0)
-  assert.equal(view.errors.at(-1), '还没有可用的转写。可以附上 SRT 字幕，或先准备好转写。')
+  assert.ok(view.installs.includes('open:whisper_not_installed'))
 })
 
 const axios422 = detail => Object.assign(new Error('Request failed with status code 422'), { response: { status: 422, data: { detail } } })
@@ -338,9 +386,11 @@ test('R21: the desktop follows the backend skippable flag instead of inferring t
   const missing = check(false, 'whisper_not_installed', 'install_whisper')
   const skippable = { ...report({ transcription: { ...missing, skippable: true } }), analysis_mode: 'visual' }
   assert.equal(readiness.submissionBlock(skippable, false, true, { source: 'file' }), null)
+  assert.equal(readiness.visibleIssues(skippable, false, { source: 'file' }).length, 0)
   // visual mode without the flag (e.g. no vision model): blocked like any other missing transcriber
   const visualOnly = { ...report({ transcription: missing }), analysis_mode: 'visual' }
   assert.equal(readiness.submissionBlock(visualOnly, false, true, { source: 'file' }), 'transcription')
+  assert.equal(readiness.visibleIssues(visualOnly, false, { source: 'file' })[0].key, 'transcription')
   const source = fs.readFileSync(path.join(__dirname, '../src/features/studio/importReadiness.ts'), 'utf8')
   assert.doesNotMatch(source, /analysis_mode === 'visual'/)
 })
@@ -363,4 +413,59 @@ test('R22 #212: a whisper failure offers transcription settings (install entry),
   for (const code of ['source_unreadable', 'source_too_short', 'source_no_audio', 'source_not_found']) {
     assert.deepEqual({ ...readiness.failureSettings(code) }, { label: '换一个视频', to: '/' })
   }
+})
+
+test('a selected Twitch archive submits its identifiers without a file picker or playback URL', async () => {
+  const view = render({ source: 'file', url: '', remote: { kind: 'twitch', id: 'selected-archive', title: 'Final round', direct_video_id: '123' } })
+  await button(view.tree, 'replays.generate').props.onClick()
+  assert.equal(view.calls.length, 1)
+  const [form] = view.calls
+  assert.equal(form.get('twitch_video_id'), '123')
+  assert.equal(form.get('channel_replay_id'), 'selected-archive')
+  assert.equal(form.get('auto_start'), 'true')
+  assert.equal(form.get('video'), undefined)
+  assert.equal(form.get('url'), undefined)
+})
+
+test('a selected OBS replay submits obs_capture_id with the home-selected platforms', async () => {
+  const view = render({ source: 'replay', url: '', remote: { kind: 'obs', id: 'obs-cap-1', title: 'OBS · Stream', seconds: 300 } })
+  const seg = nodes(view.tree).find(node => node.type === 'segmented')
+  assert.deepEqual([...seg.props.options.map(o => o.value)], ['link', 'file', 'replay'])
+  await button(view.tree, 'replays.generate').props.onClick()
+  assert.equal(view.calls.length, 1)
+  const [form] = view.calls
+  assert.equal(form.get('obs_capture_id'), 'obs-cap-1')
+  assert.equal(form.get('replay_source'), 'obs')
+  assert.equal(form.get('name'), 'OBS · Stream')
+  assert.equal(form.get('auto_start'), 'true')
+  assert.equal(form.get('video'), undefined)
+  assert.equal(form.get('url'), undefined)
+})
+
+test('a matching platform subtitle probe starts import without local ASR under bundled defaults', async () => {
+  const view = render({ withPlatformSubs: true, report: report({ transcription: check(false, 'whisper_not_installed', 'install_whisper') }) })
+  await button(view.tree, '生成成片').props.onClick()
+  assert.equal(view.calls.length, 1)
+  assert.equal(view.calls[0].get('url'), 'https://youtube.com/watch?v=video')
+})
+
+test('fresh users can open the sample or start connecting', () => {
+  const view = render({ blocked: true })
+  assert.ok(button(view.tree, '先看示例'))
+  button(view.tree, '剪自己的视频').props.onClick()
+  assert.deepEqual(view.blocked, ['setup'])
+})
+
+test('live replay tab shows NEW badge until clicked and persists dismissal', () => {
+  const view = render({ source: 'link' })
+  const hasNewBadge = tree => tree.some(node => node.props?.className === 'replay-new-badge' && node.props?.children === 'NEW')
+  assert.equal(hasNewBadge(view.renderReplayLabel(false)), true)
+  assert.equal(view.storage.get('autoclip.seen.live_replay_tab'), undefined)
+
+  assert.equal(hasNewBadge(view.renderReplayLabel(true)), false)
+  assert.equal(view.storage.get('autoclip.seen.live_replay_tab'), '1')
+
+  // Switching back to another tab or reloading keeps the NEW badge dismissed
+  assert.equal(hasNewBadge(view.renderReplayLabel(false)), false)
+  assert.equal(hasNewBadge(view.renderReplayLabel(false, true)), false)
 })

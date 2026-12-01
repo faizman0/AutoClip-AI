@@ -11,8 +11,12 @@ from enum import Enum
 from dataclasses import dataclass
 from pathlib import Path
 
+from backend.core import gemini_transport
+from backend.core.failure_attribution import ProviderTransportError
+from backend.core.llm_retry import retry_after_from_error
 from backend.core.llm_telemetry import hostname_of_base_url, sanitize_exception_text, sanitize_model, log_safe_exception
 from backend.core.failure_logging import failure_logger
+from backend.core.upstream_errors import http_error_parts
 
 logger = failure_logger(__name__)
 
@@ -20,6 +24,7 @@ class ProviderType(Enum):
     """模型提供商类型"""
     DASHSCOPE = "dashscope"  # 阿里通义千问
     OPENAI = "openai"        # OpenAI
+    CHATGPT_SUBSCRIPTION = "chatgpt_subscription"  # Sign in with ChatGPT 订阅
     GEMINI = "gemini"        # Google Gemini
     SILICONFLOW = "siliconflow"  # 硅基流动
 
@@ -61,7 +66,9 @@ class LLMProvider(ABC):
 
         def wrapped(self, prompt: str, input_data: Any = None, **call_kwargs):
             from backend.core.llm_telemetry import observe_provider_call
-            return observe_provider_call(self, raw, prompt, input_data, **call_kwargs)
+            from backend.services.obs.billing import is_obs
+            method = LLMProvider._obs_call if is_obs() else raw
+            return observe_provider_call(self, method, prompt, input_data, **call_kwargs)
 
         wrapped._llm_telemetry = True  # type: ignore[attr-defined]
         cls.call = wrapped  # type: ignore[method-assign]
@@ -70,6 +77,26 @@ class LLMProvider(ABC):
         self.api_key = api_key
         self.model_name = model_name
         self.kwargs = kwargs
+
+    def _obs_call(self, prompt, input_data=None, **kwargs):
+        from backend.services.obs.billing import CallPaused, chat
+        from backend.core.llm_stream import from_chat_json
+        from backend.core.provider_endpoint import official_chat_url
+        base = getattr(self, 'base_url', '')
+        if not base:
+            if isinstance(self, OpenAIProvider):
+                base = OPENAI_OFFICIAL_BASE_URL
+            elif isinstance(self, GeminiProvider):
+                base = official_chat_url('gemini') or ''
+        if not base:
+            raise CallPaused('OBS requires a configured chat endpoint', code='bad_endpoint')
+        model = self.request_model()
+        payload = token_param_kwargs(model, base, _ollama_thinking_chat_kwargs(base, guarded_chat_kwargs(base, {
+            **kwargs, 'stream': True, 'model': model,
+            'messages': [{'role': 'user', 'content': self._build_full_input(prompt, input_data)}],
+        })))
+        result = from_chat_json(chat('analysis', base, payload, self.api_key, _http_timeout(180)))
+        return LLMResponse(result.content, result.usage, model, result.finish_reason)
 
     def request_model(self) -> str:
         """Model for this request only. Never writes ``self.model_name``."""
@@ -323,13 +350,41 @@ def is_local_url(url: Optional[str]) -> bool:
         return False
 
 
+def _openai_timeout(read: float, *, connect: float):
+    """Build a Timeout compatible with the installed openai SDK (httpx2 on openai>=3, httpx on older)."""
+    try:
+        import openai
+        timeout_cls = getattr(openai, "Timeout", None)
+        if timeout_cls is not None:
+            return timeout_cls(read, connect=connect)
+    except ImportError:
+        pass
+    try:
+        import httpx
+        return httpx.Timeout(read, connect=connect)
+    except ImportError:  # pragma: no cover - httpx/httpx2 ships with openai
+        return read
+
+
+def _openai_http_client(**kwargs):
+    """Build an HTTP client compatible with openai.OpenAI(http_client=...)."""
+    try:
+        import openai
+        client_cls = getattr(openai, "DefaultHttpxClient", None)
+        if client_cls is not None:
+            return client_cls(**kwargs)
+    except ImportError:
+        pass
+    import httpx
+    return httpx.Client(**kwargs)
+
+
 def make_openai_http_client(base_url: Optional[str]):
-    """本地地址 → 不信任环境 / 系统代理的 httpx.Client；其它返回 None（用 SDK 默认）。"""
+    """本地地址 → 不信任环境 / 系统代理的 HTTP 客户端；其它返回 None（用 SDK 默认）。"""
     if not is_local_url(base_url):
         return None
     try:
-        import httpx
-        return httpx.Client(trust_env=False)
+        return _openai_http_client(trust_env=False)
     except Exception:  # noqa: BLE001
         return None
 
@@ -371,6 +426,8 @@ def deepseek_chat_kwargs(base_url: Optional[str], request: Dict[str, Any]) -> Di
 # - 开源 Qwen3（qwen3-32b 等）与 Omni 系列另有流式限制，不碰；
 # - 不在清单里的型号、不是百炼地址的兼容接口（中转 / 代理 / 本地），请求体一律不变。
 QWEN_HYBRID_THINKING_MODELS = frozenset({
+    # Qwen4
+    "qwen4-max",
     # Qwen3.8
     "qwen3.8-max", "qwen3.8-max-0902", "qwen3.8-flash", "qwen3.8-27b",
     # Qwen3.7（qwen3.7-max-preview / qwen3.7-max-2026-05-17 仅思考，不在这里）
@@ -415,9 +472,103 @@ def dashscope_chat_kwargs(base_url: Optional[str], request: Dict[str, Any]) -> D
     return guarded
 
 
+_KNOWN_THINKING_RELAY_HOSTS = frozenset({
+    "apimart.ai",
+    "88api.ai",
+    "infistar.ai",
+    "infistar.cc",
+    "siliconflow.cn",
+    "openrouter.ai",
+})
+
+
+def is_known_thinking_relay(base_url: Optional[str]) -> bool:
+    """Known preset OpenAI-compatible gateways that route Qwen/DeepSeek hybrid thinking models."""
+    from urllib.parse import urlparse
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    host = (urlparse(raw if "://" in raw else "https://" + raw).hostname or "").lower()
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _KNOWN_THINKING_RELAY_HOSTS)
+
+
+def relay_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any]) -> Dict[str, Any]:
+    """Disable default deep thinking for allowlisted Qwen/DeepSeek models on known preset relays.
+
+    Unknown custom proxies remain unchanged so strict proxies never receive unexpected keys.
+    If a known relay rejects the thinking parameter with HTTP 400, OpenAIProvider.call() strips
+    it and retries once.
+    """
+    if not is_known_thinking_relay(base_url):
+        return request
+    raw_model = (request.get("model") or "").strip().lower()
+    bare_model = raw_model.rsplit("/", 1)[-1]
+    if bare_model in QWEN_HYBRID_THINKING_MODELS:
+        guarded = dict(request)
+        extra = dict(guarded.get("extra_body") or {})
+        extra.setdefault("enable_thinking", False)
+        guarded["extra_body"] = extra
+        return guarded
+    if bare_model.startswith("deepseek-") and "reasoner" not in bare_model and "r1" not in bare_model and "thinking" not in bare_model:
+        guarded = dict(request)
+        extra = dict(guarded.get("extra_body") or {})
+        extra.setdefault("thinking", {"type": "disabled"})
+        guarded["extra_body"] = extra
+        if guarded.get("max_tokens") is None:
+            guarded["max_tokens"] = DEEPSEEK_COMPLETION_TOKEN_CAP
+        return guarded
+    return request
+
+
+def _ollama_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any]) -> Dict[str, Any]:
+    """Disable default deep thinking on local Ollama hybrid models (Qwen3/3.5, Gemma4) for structured JSON steps.
+
+    Sends both Ollama's OpenAI-compatible ``reasoning_effort: "none"`` and extension ``think: False``
+    so thinking is disabled across Ollama versions. If an older Ollama or local server rejects either
+    parameter with HTTP 400, OpenAIProvider.call() strips them and retries once.
+    """
+    if not is_local_url(base_url):
+        return request
+    raw_model = (request.get("model") or "").strip().lower()
+    bare_model = raw_model.rsplit("/", 1)[-1]
+    if not bare_model.startswith(("qwen3", "gemma4")):
+        return request
+    guarded = dict(request)
+    extra = dict(guarded.get("extra_body") or {})
+    extra.setdefault("think", False)
+    if "reasoning_effort" not in guarded:
+        extra.setdefault("reasoning_effort", "none")
+    guarded["extra_body"] = extra
+    return guarded
+
+
+def _strip_thinking_extra_body(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    extra = payload.get("extra_body")
+    keys = ("enable_thinking", "thinking", "think", "reasoning_effort")
+    if not isinstance(extra, dict) or not any(k in extra for k in keys):
+        return None
+    stripped_extra = {k: v for k, v in extra.items() if k not in keys}
+    cleaned = dict(payload)
+    if stripped_extra:
+        cleaned["extra_body"] = stripped_extra
+    else:
+        cleaned.pop("extra_body", None)
+    return cleaned
+
+
+def _rejects_thinking_param(error: Any) -> bool:
+    if getattr(error, "status_code", None) != 400:
+        return False
+    text = str(error or "").lower()
+    return any(tok in text for tok in (
+        "enable_thinking", "thinking", "think", "reasoning_effort", "reasoning",
+        "extra_body", "unrecognized", "unknown parameter", "unsupported",
+    ))
+
+
 def guarded_chat_kwargs(base_url: Optional[str], request: Dict[str, Any]) -> Dict[str, Any]:
-    """所有 OpenAI 兼容文字请求都经过这里：DeepSeek 与百炼 Qwen 的思考开关。"""
-    return dashscope_chat_kwargs(base_url, deepseek_chat_kwargs(base_url, request))
+    """所有 OpenAI 兼容文字请求都经过这里：DeepSeek、百炼 Qwen 与已知预设中转站思考开关。"""
+    return relay_thinking_chat_kwargs(base_url, dashscope_chat_kwargs(base_url, deepseek_chat_kwargs(base_url, request)))
 
 
 def http_chat_body(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -468,11 +619,7 @@ def _budget_request_timeout(default_read: float):
     if not clip_job_active():
         return None
     read = clip_job_read_timeout(default_read)
-    try:
-        import httpx
-        return httpx.Timeout(read, connect=min(LLM_CONNECT_TIMEOUT_SEC, read))
-    except ImportError:  # pragma: no cover
-        return read
+    return _openai_timeout(read, connect=min(LLM_CONNECT_TIMEOUT_SEC, read))
 
 
 # OpenAI 官方的推理型号（o 系列、gpt-5 及以后）不认 max_tokens，返回 400 要求改用
@@ -528,23 +675,37 @@ class OpenAIProvider(LLMProvider):
     def __init__(self, api_key: str, model_name: str = "gpt-4o-mini", **kwargs):
         super().__init__(api_key, model_name, **kwargs)
         self.base_url = normalize_base_url(kwargs.get("base_url") or os.getenv("OPENAI_BASE_URL"))
+        self._configured_api_key = api_key
         self.is_custom_endpoint = bool(self.base_url) and self.base_url != OPENAI_OFFICIAL_BASE_URL
-        if not api_key and self.is_custom_endpoint:
+        if not api_key and (self.is_custom_endpoint or kwargs.get('http_headers')):
             api_key = OPENAI_COMPATIBLE_PLACEHOLDER_KEY
             self.api_key = api_key
         try:
             import openai
-            client_kwargs = {"api_key": api_key, "max_retries": LLM_SDK_MAX_RETRIES}
-            try:
-                import httpx
-                client_kwargs["timeout"] = httpx.Timeout(LLM_READ_TIMEOUT_SEC, connect=LLM_CONNECT_TIMEOUT_SEC)
-            except ImportError:  # pragma: no cover - httpx ships with openai
-                client_kwargs["timeout"] = LLM_READ_TIMEOUT_SEC
+            client_kwargs = {
+                "api_key": api_key,
+                "max_retries": LLM_SDK_MAX_RETRIES,
+                "timeout": _openai_timeout(LLM_READ_TIMEOUT_SEC, connect=LLM_CONNECT_TIMEOUT_SEC),
+            }
             if self.base_url:
                 client_kwargs["base_url"] = self.base_url
                 http_client = make_openai_http_client(self.base_url)
                 if http_client is not None:
                     client_kwargs["http_client"] = http_client
+            if kwargs.get('http_headers'):
+                custom_headers = dict(kwargs['http_headers'])
+
+                def apply_headers(request):
+                    # Apply after the SDK builds its defaults; HTTPX replaces case-insensitively.
+                    if not self._configured_api_key:
+                        request.headers.pop('Authorization', None)  # no synthetic bearer for header-only auth
+                    request.headers.update(custom_headers)
+                # Custom authorization headers must not follow a redirect to another endpoint.
+                client_kwargs['http_client'] = _openai_http_client(
+                    trust_env=not is_local_url(self.base_url),
+                    follow_redirects=False,
+                    event_hooks={'request': [apply_headers]},
+                )
             self.client = openai.OpenAI(**client_kwargs)
         except ImportError:
             raise ImportError("请安装openai: pip install openai")
@@ -554,31 +715,47 @@ class OpenAIProvider(LLMProvider):
         try:
             model = self.request_model()
             full_input = self._build_full_input(prompt, input_data)
-            payload = token_param_kwargs(model, self.base_url, guarded_chat_kwargs(self.base_url, {
+            from backend.core.custom_request_options import apply_chat_options
+            payload = token_param_kwargs(model, self.base_url, _ollama_thinking_chat_kwargs(self.base_url, guarded_chat_kwargs(self.base_url, apply_chat_options({
                 "model": model,
                 "messages": [{"role": "user", "content": full_input}],
                 **{key: value for key, value in kwargs.items() if key != "stream"},
-            }))
+            }, getattr(self, 'kwargs', {})))))
             # A long think used to die on a silent socket. Stream when the host
             # can; a refusal or a single JSON body is assembled the same way.
             payload["stream"] = True
             from backend.core.llm_stream import collect_sdk, create_openai_chat
+            from backend.core.llm_usage import current_stage
             request_timeout = _budget_request_timeout(LLM_READ_TIMEOUT_SEC)
+            client = self.client
+            if request_timeout is not None and current_stage() == 'packaging':
+                # SDK retries reuse the original read timeout. A second POST can consume
+                # the time reserved for captions before a stream handle even exists.
+                client = client.with_options(max_retries=0)
             try:
                 response = create_openai_chat(
-                    self.client, payload, request_timeout, lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
-            except Exception as error:  # noqa: BLE001 - only the max_tokens 400 is retried
-                if payload.get("max_tokens") is None or getattr(error, "status_code", None) != 400 \
-                        or not asks_for_max_completion_tokens(error):
+                    client, payload, request_timeout, lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+            except Exception as error:  # noqa: BLE001 - retry targeted HTTP 400 compatibility rejections once
+                retry_payload = None
+                if payload.get("max_tokens") is not None and getattr(error, "status_code", None) == 400 \
+                        and asks_for_max_completion_tokens(error):
+                    retry_payload = to_max_completion_tokens(payload)
+                    logger.info("模型 %s 不支持 max_tokens，改用 max_completion_tokens 重试一次", sanitize_model(model))
+                elif getattr(error, "status_code", None) == 400 and (
+                    _rejects_thinking_param(error) or is_local_url(self.base_url)
+                ):
+                    retry_payload = _strip_thinking_extra_body(payload)
+                    if retry_payload is not None:
+                        logger.info("接口拒绝关闭思考参数，移除 thinking/enable_thinking 后重试一次 (%s)", sanitize_model(model))
+                if retry_payload is None:
                     raise
                 # The manager reserved the first SDK call, not this compatibility
                 # resend. Reserve its SDK retries too before issuing another request.
                 from backend.core.llm_degrade import consume_chunk_call
                 if not consume_chunk_call():
                     raise
-                logger.info("模型 %s 不支持 max_tokens，改用 max_completion_tokens 重试一次", sanitize_model(model))
                 response = create_openai_chat(
-                    self.client, to_max_completion_tokens(payload),
+                    client, retry_payload,
                     _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
                     lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
             collected = collect_sdk(response)
@@ -653,69 +830,112 @@ def _attach_gemini_error_body(error: BaseException) -> None:
         return
 
 
+_GEMINI_RETIRED_PRESET_MODELS = frozenset({
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+})
+_GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+_GEMINI_LITE_FALLBACK_MODEL = "gemini-2.5-flash-lite"
+
+
 class GeminiProvider(LLMProvider):
     """Google Gemini提供商"""
     
-    def __init__(self, api_key: str, model_name: str = "gemini-3.8-flash", **kwargs):
+    def __init__(self, api_key: str, model_name: str = _GEMINI_FALLBACK_MODEL, **kwargs):
         super().__init__(api_key, model_name, **kwargs)
-        try:
-            # New unified Google GenAI SDK (replaces the deprecated
-            # google-generativeai package).
-            from google import genai
-            self.client = genai.Client(api_key=api_key)
-        except ImportError:
-            raise ImportError("请安装google-genai: pip install google-genai")
+        self.base_url = kwargs.get('base_url') or 'https://generativelanguage.googleapis.com/v1beta'
 
     def call(self, prompt: str, input_data: Any = None, **kwargs) -> LLMResponse:
         """调用Gemini API"""
+        import requests
+
         try:
             full_input = self._build_full_input(prompt, input_data)
 
-            # Map a max-tokens hint onto the new SDK's config object if present.
-            config = None
-            max_tokens = kwargs.get("max_tokens") or kwargs.get("max_output_tokens")
-            if max_tokens:
-                from google.genai import types
-                config = types.GenerateContentConfig(max_output_tokens=max_tokens)
-
             model = self.request_model()
-            from backend.core.llm_degrade import consume_chunk_call
-            from backend.core.llm_stream import StreamRejected, collect_sdk, exception_rejects_stream
-            method = getattr(self.client.models, "generate_content_stream", None)
-            if method is not None:
-                try:
-                    collected = collect_sdk(method(model=model, contents=full_input, config=config))
-                    return LLMResponse(
-                        content=collected.content if collected.content is not None else "",
-                        model=model,
-                        finish_reason=collected.finish_reason,
-                    )
-                except StreamRejected as rejected:
-                    if not consume_chunk_call():
-                        raise rejected.error
-                    logger.info("上游不接受 stream，改回整包响应再试一次")
-                except Exception as error:  # noqa: BLE001 - only a stream refusal falls back
-                    if not exception_rejects_stream(error):
-                        raise
-                    if not consume_chunk_call():
-                        raise
-                    logger.info("上游不接受 stream，改回整包响应再试一次")
-            response = self.client.models.generate_content(
-                model=model,
-                contents=full_input,
-                config=config,
-            )
+            from backend.core.job_budget import clip_job_active, clip_job_read_timeout
+            from backend.core.llm_stream import budget_watch
 
+            def _send(target_model: str):
+                payload = {
+                    'model': target_model,
+                    'messages': [{'role': 'user', 'content': full_input}],
+                    'temperature': kwargs.get('temperature'),
+                    'top_p': kwargs.get('top_p'),
+                    'max_tokens': kwargs.get('max_tokens'),
+                    'max_completion_tokens': kwargs.get('max_completion_tokens'),
+                    'response_format': kwargs.get('response_format'),
+                }
+                bare = target_model.removeprefix('models/').lower()
+                if clip_job_active() and bare.startswith('gemini-2.5-flash') and 'thinking_budget' not in kwargs:
+                    payload['thinking_budget'] = 0
+                elif kwargs.get('thinking_budget') is not None:
+                    payload['thinking_budget'] = kwargs['thinking_budget']
+                url, headers, body = gemini_transport.request(self.base_url, self.api_key, payload)
+                timeout = clip_job_read_timeout(LLM_READ_TIMEOUT_SEC)
+                with requests.post(url, headers=headers, json=body,
+                                   auth=gemini_transport.native_auth,
+                                   timeout=(min(LLM_CONNECT_TIMEOUT_SEC, timeout), timeout), stream=True) as response:
+                    with budget_watch(response):
+                        response_body = response.content
+                        response.raise_for_status()
+                        return gemini_transport.completion(json.loads(response_body))
+
+            try:
+                result = _send(model)
+            except requests.HTTPError as err:
+                status = getattr(getattr(err, 'response', None), 'status_code', None)
+                bare = model.removeprefix('models/').strip().lower()
+                is_official = gemini_transport.is_official_gemini('gemini', self.base_url)
+                if (
+                    status == 404
+                    and is_official
+                    and (bare in _GEMINI_RETIRED_PRESET_MODELS or bare.startswith("gemini-3."))
+                ):
+                    logger.info("Gemini 预设模型 %s 返回 404，自动回退至 %s 重试一次", sanitize_model(model), _GEMINI_FALLBACK_MODEL)
+                    model = _GEMINI_FALLBACK_MODEL
+                    result = _send(model)
+                elif (
+                    status == 429
+                    and is_official
+                    and clip_job_active()
+                    and bare != _GEMINI_LITE_FALLBACK_MODEL
+                    and bare.startswith("gemini-")
+                ):
+                    # Free-tier Gemini grants a separate, higher quota bucket to gemini-2.5-flash-lite.
+                    # During an active clip job, try falling back once before failing the chunk.
+                    logger.info(
+                        "Gemini 模型 %s 触发 429 限流/配额上限，自动降级至 %s 重试一次",
+                        sanitize_model(model),
+                        _GEMINI_LITE_FALLBACK_MODEL,
+                    )
+                    model = _GEMINI_LITE_FALLBACK_MODEL
+                    result = _send(model)
+                else:
+                    raise
+            choice = result['choices'][0]
             return LLMResponse(
-                content=response.text,
+                content=choice['message']['content'],
                 model=model,
-                finish_reason=getattr(response, 'finish_reason', None)
+                usage=result['usage'],
+                finish_reason=choice['finish_reason'],
             )
 
         except Exception as e:
             from backend.core.job_budget import promote_if_budget_spent
             promote_if_budget_spent(e)
             _attach_gemini_error_body(e)
+            if isinstance(e, (requests.Timeout, requests.ConnectionError, requests.HTTPError)):
+                status, body = http_error_parts(e)
+                transport = ProviderTransportError(type(e).__name__, http_status=status,
+                                                   timed_out=isinstance(e, requests.Timeout))
+                transport.body = body if status is not None else (
+                    'timeout' if isinstance(e, requests.Timeout) else 'connection error')
+                transport.retry_after = retry_after_from_error(e)
+                e = transport
             logger.error(f"Gemini调用失败: {sanitize_exception_text(e)}")
             raise log_safe_exception(e) from None
     
@@ -800,12 +1020,86 @@ class SiliconFlowProvider(LLMProvider):
         """获取硅基流动可用模型（内置常用名单；设置页会再按账号实时拉取）"""
         return _catalog_model_infos(ProviderType.SILICONFLOW)
 
+class ChatGPTSubscriptionProvider(LLMProvider):
+    """Sign in with ChatGPT (SIWC) 订阅提供商（走官方 /v1/responses 流式接口）。"""
+
+    def __init__(self, api_key: str = "", model_name: str = "gpt-5", **kwargs):
+        super().__init__(api_key or "", model_name, **kwargs)
+        self.connection_id = str(kwargs.get("connection_id") or "chatgpt_subscription")
+        from backend.services import chatgpt_siwc
+        self.base_url = str(kwargs.get("base_url") or chatgpt_siwc.get_config().api_base).rstrip("/")
+
+    def call(self, prompt: str, input_data: Any = None, **kwargs) -> LLMResponse:
+        from backend.core.openai_responses_transport import ResponsesTransportError, call_responses_stream
+        from backend.services import chatgpt_siwc
+
+        model = self.request_model()
+        full_input = self._build_full_input(prompt, input_data)
+        timeout = _http_timeout(LLM_READ_TIMEOUT_SEC)
+        try:
+            result = call_responses_stream(
+                api_base=self.base_url,
+                model=model,
+                input_messages=[{"role": "user", "content": full_input}],
+                token_provider=lambda force: chatgpt_siwc.ensure_access_token(self.connection_id, force_refresh=force),
+                extra_kwargs=kwargs,
+                timeout=timeout,
+            )
+            return LLMResponse(
+                content=result.content,
+                usage=result.usage,
+                model=result.model or model,
+                finish_reason=result.finish_reason,
+            )
+        except (chatgpt_siwc.SIWCError, ResponsesTransportError) as exc:
+            from backend.core.job_budget import promote_if_budget_spent
+            promote_if_budget_spent(exc)
+            transport = ProviderTransportError(
+                exc.message,
+                http_status=exc.http_status or (401 if exc.code == "subscription_reconnect" else 429 if exc.code == "subscription_quota" else None),
+                timed_out=(exc.code == "timeout"),
+            )
+            transport.body = {"error": {"code": exc.code, "message": exc.message}}
+            logger.error("ChatGPT Subscription 调用失败: %s", sanitize_exception_text(transport))
+            raise log_safe_exception(transport) from None
+        except Exception as e:
+            from backend.core.job_budget import promote_if_budget_spent
+            promote_if_budget_spent(e)
+            logger.error("ChatGPT Subscription 调用失败: %s", sanitize_exception_text(e))
+            raise log_safe_exception(e) from None
+
+    def test_connection(self) -> bool:
+        try:
+            response = self.call("Reply OK.")
+            return bool(response and str(response.content or "").strip())
+        except Exception as e:
+            logger.error("ChatGPT Subscription 连接测试失败: %s", sanitize_exception_text(e))
+            return False
+
+    def get_available_models(self) -> List[ModelInfo]:
+        from backend.services import chatgpt_siwc
+        try:
+            items = chatgpt_siwc.list_models(self.connection_id)
+        except Exception:  # noqa: BLE001
+            return []
+        return [
+            ModelInfo(
+                name=item["id"],
+                display_name=item.get("display_name") or item["id"],
+                provider=ProviderType.CHATGPT_SUBSCRIPTION,
+                max_tokens=128000,
+            )
+            for item in items
+        ]
+
+
 class LLMProviderFactory:
     """LLM提供商工厂"""
     
     _providers = {
         ProviderType.DASHSCOPE: DashScopeProvider,
         ProviderType.OPENAI: OpenAIProvider,
+        ProviderType.CHATGPT_SUBSCRIPTION: ChatGPTSubscriptionProvider,
         ProviderType.GEMINI: GeminiProvider,
         ProviderType.SILICONFLOW: SiliconFlowProvider,
     }

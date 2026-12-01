@@ -3,14 +3,15 @@
  * Driven by backend/presets/provider_presets.json. No React, no telemetry payloads.
  */
 import { PROVIDERS, type ProviderKey } from './providers'
+import { dynamicProviderVisibleForLocale, promotionCurrentlyPromoted, promotionDelisted, promotionEligible, promotionRank } from './sponsorPromoState'
 import { compareRecommended, displayCatalogGroup, qualityFor } from './providerQuality'
-import { getCatalog, getProvider, resolveProviderId, type ProviderGroupId, type ProviderPreset } from './providerPresets'
+import { getProvider, listAllProviders, resolveProviderId, type ProviderGroupId, type ProviderPreset } from './providerPresets'
 import { cleanBinding, newConnection, presetKey, endpointProviderReady } from './modelSettingsLogic'
 import type { Connection, ModelSettings } from './modelSettingsApi'
 import { syncFollowingCover } from './modelDefaults'
 
 export type CapabilityFilter = 'all' | 'language' | 'asr' | 'tts' | 'image' | 'music' | 'video'
-export type CatalogConnectKind = 'legacy' | 'local_asr' | 'compatible' | 'guide' | 'needs_endpoint'
+export type CatalogConnectKind = 'legacy' | 'local_asr' | 'compatible' | 'guide' | 'needs_endpoint' | 'oauth_subscription'
 export type LocalAsrId = 'whisper' | 'sensevoice'
 export type LocalAsrReady = { whisper?: boolean; sensevoice?: boolean }
 
@@ -18,13 +19,13 @@ export const CAPABILITY_FILTERS: CapabilityFilter[] = ['all', 'language', 'asr',
 export const CATALOG_GROUPS: ProviderGroupId[] = ['recommended', 'popular', 'local', 'more']
 
 const LEGACY_IDS = new Set<string>([
-  'dashscope', 'openai', 'infistar', 'api88', 'apimart', 'gemini', 'deepseek',
+  'dashscope', 'openai', 'infistar', 'api88', 'apimart', 'cometapi', 'novita', 'poyo', 'gemini', 'deepseek',
   'seed', 'kimi', 'glm', 'grok', 'ollama', 'lmstudio',
 ])
 const OPENAI_LIKE = new Set(['openai-completions', 'openai-responses'])
 
 export function catalogProviders(): ProviderPreset[] {
-  return Object.values(getCatalog().providers)
+  return listAllProviders()
 }
 
 export function displayNameOf(preset: ProviderPreset): string {
@@ -33,6 +34,7 @@ export function displayNameOf(preset: ProviderPreset): string {
 
 export function connectKind(preset: ProviderPreset): CatalogConnectKind {
   if (preset.id === 'whisper' || preset.id === 'sensevoice') return 'local_asr'
+  if (preset.auth === 'oauth_siwc' || preset.id === 'chatgpt_subscription') return 'oauth_subscription'
   if (LEGACY_IDS.has(preset.id)) return 'legacy'
   if (!preset.base_url.trim()) return OPENAI_LIKE.has(preset.protocol) ? 'needs_endpoint' : 'guide'
   if (OPENAI_LIKE.has(preset.protocol)) return 'compatible'
@@ -42,7 +44,7 @@ export function connectKind(preset: ProviderPreset): CatalogConnectKind {
 /** Eligible for the live picker / as the current analysis default. Empty-URL presets are not. */
 export function isLiveConnectable(preset: ProviderPreset): boolean {
   const kind = connectKind(preset)
-  return kind === 'legacy' || kind === 'compatible' || kind === 'local_asr'
+  return kind === 'legacy' || kind === 'compatible' || kind === 'local_asr' || kind === 'oauth_subscription'
 }
 
 export function isLegacyProviderId(id: string): id is ProviderKey {
@@ -69,17 +71,41 @@ export function matchesCapability(preset: ProviderPreset, filter: CapabilityFilt
   return filter === 'all' || preset.capabilities.includes(filter)
 }
 
-export function filterCatalog(query: string, filter: CapabilityFilter): ProviderPreset[] {
-  return catalogProviders().filter(preset => matchesQuery(preset, query) && matchesCapability(preset, filter))
+export function filterCatalog(
+  query: string,
+  filter: CapabilityFilter,
+  settings?: ModelSettings,
+  chatgptSubscriptionEnabled = true,
+): ProviderPreset[] {
+  return catalogProviders().filter(preset => {
+    if (!chatgptSubscriptionEnabled && (preset.auth === 'oauth_siwc' || preset.id === 'chatgpt_subscription')) {
+      const kept = settings ? Boolean(findCatalogConnection(settings, preset)) : false
+      if (!kept) return false
+    }
+    if (promotionDelisted(preset.id) || !dynamicProviderVisibleForLocale(preset.id)) {
+      const kept = settings ? Boolean(findCatalogConnection(settings, preset)) : false
+      if (!kept) return false
+    }
+    return matchesQuery(preset, query) && matchesCapability(preset, filter)
+  })
 }
 
 export function groupCatalog(presets: ProviderPreset[]): Record<ProviderGroupId, ProviderPreset[]> {
   const groups: Record<ProviderGroupId, ProviderPreset[]> = { recommended: [], popular: [], local: [], more: [] }
-  for (const preset of presets) groups[displayCatalogGroup(preset)].push(preset)
-  groups.recommended.sort((a, b) => compareRecommended(
-    { sponsor: a.sponsor, success_tier: a.success_tier, success_rate: qualityFor(a.id)?.success_rate },
-    { sponsor: b.sponsor, success_tier: b.success_tier, success_rate: qualityFor(b.id)?.success_rate },
-  ))
+  for (const preset of presets) {
+    let group = displayCatalogGroup(preset)
+    if (group === 'recommended' && !promotionEligible(preset.id)) group = 'popular'
+    groups[group].push(preset)
+  }
+  groups.recommended.sort((a, b) => {
+    const left = promotionRank(a.id)
+    const right = promotionRank(b.id)
+    if (left !== null && right !== null && left !== right) return left - right
+    return compareRecommended(
+      { sponsor: Boolean(a.sponsor) || promotionCurrentlyPromoted(a.id), success_tier: a.success_tier, success_rate: qualityFor(a.id)?.success_rate },
+      { sponsor: Boolean(b.sponsor) || promotionCurrentlyPromoted(b.id), success_tier: b.success_tier, success_rate: qualityFor(b.id)?.success_rate },
+    )
+  })
   return groups
 }
 
@@ -94,6 +120,9 @@ export function initialLetter(preset: ProviderPreset): string {
 
 export function findCatalogConnection(settings: ModelSettings, preset: ProviderPreset): Connection | undefined {
   if (preset.id === 'whisper' || preset.id === 'sensevoice') return undefined
+  if (preset.id === 'chatgpt_subscription') {
+    return settings.connections.find(connection => connection.provider === 'chatgpt_subscription')
+  }
   const byId = settings.connections.find(connection => {
     const resolved = resolveProviderId(connection.catalog_provider_id || connection.provider) || connection.provider
     if (resolved === preset.id) return preset.id !== 'openai' || presetKey(connection) === 'openai'
@@ -124,19 +153,24 @@ export function sensevoiceAsrReady(status?: { status?: string } | null): boolean
 }
 
 /** Credentials (or a keyless connection) are configuration, not proof of connectivity. */
-export function isCatalogConfigured(settings: ModelSettings, preset: ProviderPreset): boolean {
-  const connection = findCatalogConnection(settings, preset)
+export function isCatalogConfigured(settings: ModelSettings, preset: ProviderPreset, connection = findCatalogConnection(settings, preset)): boolean {
   if (!connection || !endpointProviderReady(connection)) return false
+  if (preset.auth === 'oauth_siwc' || preset.id === 'chatgpt_subscription') {
+    return Boolean(connection.oauth_status?.connected || connection.has_key)
+  }
   if (!preset.base_url && preset.protocol !== 'local') return true
   if (preset.auth === 'none') return true
   return !!(connection.api_key?.trim() || connection.has_key)
 }
 
-export function isCatalogConnected(settings: ModelSettings, preset: ProviderPreset, asrReady: LocalAsrReady = {}): boolean {
+export function isCatalogConnected(settings: ModelSettings, preset: ProviderPreset, asrReady: LocalAsrReady = {}, connection = findCatalogConnection(settings, preset)): boolean {
   // Readiness describes the installed engine, independently of the current ASR selection.
   if (preset.id === 'whisper') return !!asrReady.whisper
   if (preset.id === 'sensevoice') return !!asrReady.sensevoice
-  return isCatalogConfigured(settings, preset) && findCatalogConnection(settings, preset)?.validation_status === 'ok'
+  if (preset.auth === 'oauth_siwc' || preset.id === 'chatgpt_subscription') {
+    return Boolean(connection && (connection.oauth_status?.connected || connection.has_key) && !connection.oauth_status?.needs_reauth)
+  }
+  return isCatalogConfigured(settings, preset, connection) && connection?.validation_status === 'ok'
 }
 
 export function selectLocalAsr(settings: ModelSettings, id: LocalAsrId, model?: string): ModelSettings {
@@ -149,6 +183,18 @@ export function selectLocalAsr(settings: ModelSettings, id: LocalAsrId, model?: 
 export function catalogDraftConnection(preset: ProviderPreset, id = `draft:${preset.id}`): Connection | undefined {
   const kind = connectKind(preset)
   if (kind === 'local_asr' || (kind === 'guide' && preset.base_url)) return undefined
+  if (kind === 'oauth_subscription') {
+    return {
+      id: id === `draft:${preset.id}` ? 'chatgpt_subscription' : id,
+      name: 'ChatGPT',
+      provider: 'chatgpt_subscription',
+      base_url: preset.base_url,
+      api_key: '',
+      image_api: 'auto',
+      image_base_url: '',
+      base_url_source: 'preset',
+    }
+  }
   if (kind === 'legacy' && isLegacyProviderId(preset.id)) return newConnection(preset.id, id)
   return {
     id,
@@ -190,7 +236,7 @@ export function ensureCatalogConnection(
   }
   const connection = kind === 'legacy' && isLegacyProviderId(preset.id)
     ? createLegacy(preset.id)
-    : catalogDraftConnection(preset, createId())!
+    : catalogDraftConnection(preset, kind === 'oauth_subscription' ? preset.id : createId())!
   let next: ModelSettings = { ...settings, connections: [...settings.connections, connection] }
   if (!settings.analysis && preset.capabilities.includes('language') && (kind === 'legacy' || !!preset.base_url)) {
     next = assignAnalysis(next, connection)
@@ -225,7 +271,7 @@ export function matchedCatalogPreset(connection: Connection): ProviderPreset | u
   const host = catalogHost(connection.base_url)
   if (!host) return undefined
   return catalogProviders().find(preset => (
-    catalogHost(preset.base_url) === host && OPENAI_LIKE.has(preset.protocol)
+    preset.id !== 'openai' && preset.auth !== 'oauth_siwc' && catalogHost(preset.base_url) === host && OPENAI_LIKE.has(preset.protocol)
   ))
 }
 
@@ -236,4 +282,18 @@ export function isUnmatchedCompatible(connection: Connection): boolean {
 
 export function unmatchedCompatibleConnections(settings: ModelSettings): Connection[] {
   return settings.connections.filter(isUnmatchedCompatible)
+}
+
+export function unsavedConnectionIds(
+  current: ModelSettings | null | undefined,
+  saved: ModelSettings | null | undefined,
+): Set<string> {
+  const ids = new Set<string>()
+  if (!current) return ids
+  const savedById = new Map((saved?.connections || []).map(connection => [connection.id, connection]))
+  for (const connection of current.connections) {
+    const prev = savedById.get(connection.id)
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(connection)) ids.add(connection.id)
+  }
+  return ids
 }

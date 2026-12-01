@@ -25,6 +25,7 @@ COPY frontend/ ./
 COPY src-tauri/tauri.conf.json /app/src-tauri/tauri.conf.json
 # Frontend imports the shared provider presets, measured quality tiers, and the failure-code catalog.
 COPY backend/presets/provider_presets.json /app/backend/presets/provider_presets.json
+COPY backend/assets/example/cover.jpg /app/backend/assets/example/cover.jpg
 COPY backend/presets/provider_quality.json /app/backend/presets/provider_quality.json
 COPY backend/core/event_catalog.json backend/core/failure_messages.json /app/backend/core/
 
@@ -54,7 +55,7 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt ./
 
 # 安装Python依赖
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt flower==2.2.0
 
 # 第三阶段：最终镜像
 FROM python:3.11-slim
@@ -85,9 +86,9 @@ COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 # 复制项目文件
 COPY backend/ ./backend/
 COPY scripts/ ./scripts/
-COPY init_database.py ./
+COPY scripts/ops/init_database.py ./
 COPY env.example .env
-COPY docker-entrypoint.sh ./
+COPY docker/docker-entrypoint.sh ./
 
 # 创建必要的目录
 RUN mkdir -p data/projects data/uploads data/temp data/output logs
@@ -102,7 +103,8 @@ RUN chmod -R 755 data logs
 USER autoclip
 
 # 暴露端口
-EXPOSE 8000 3000
+# Web UI and API share the same listener; Compose publishes it on 3000 and 8000.
+EXPOSE 8000
 
 # 健康检查
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \

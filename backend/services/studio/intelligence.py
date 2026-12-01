@@ -1,10 +1,13 @@
-"""Bounded still-frame analysis through an OpenAI-compatible vision endpoint."""
+"""Bounded still-frame analysis through Gemini-native or OpenAI-compatible endpoints."""
 from backend.core.failure_codes import UserFacingError
 from backend.core.llm_stream import StreamError
+from backend.core import gemini_transport
 from backend.core.failure_attribution import ModelResponseInvalid  
 import base64
 import json
+import logging
 import math
+import re
 import subprocess
 import tempfile
 import time
@@ -18,6 +21,8 @@ from pydantic import Field
 from backend.services.studio.models import Scene, Draft, Preferences
 from backend.services.publish_export import _probe
 from backend.utils.ffmpeg_utils import get_ffmpeg_path, get_ffprobe_path
+
+logger = logging.getLogger(__name__)
 
 
 def visual_config():
@@ -43,11 +48,58 @@ def source_frame_analysis_allowed():
     except ValueError:
         return False
 
+_THINK_BLOCK_RE = re.compile(
+    r'<(?:think|thought|thinking)\b[^>]*>[\s\S]*?</(?:think|thought|thinking)>',
+    re.IGNORECASE,
+)
+_OPEN_THINK_TAG_RE = re.compile(r'<(?:think|thought|thinking)\b[^>]*>', re.IGNORECASE)
+_FENCED_JSON_RE = re.compile(r'```(?:json)?\s*([\s\S]*?)```', re.IGNORECASE)
+
+
 def decode_json(raw):
-    raw = raw.strip()
-    if raw.startswith('```'):
-        raw = raw.split('\n', 1)[1].rsplit('```', 1)[0].strip()
-    return json.loads(raw)
+    text = _THINK_BLOCK_RE.sub('', str(raw or '')).strip()
+    if text and _OPEN_THINK_TAG_RE.search(text):
+        text = _OPEN_THINK_TAG_RE.sub('', text).strip()
+    if not text:
+        raise ValueError('Empty JSON response')
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    fenced = list(_FENCED_JSON_RE.finditer(text))
+    if fenced:
+        parsed_blocks = []
+        for match in fenced:
+            inner = match.group(1).strip()
+            if not inner:
+                continue
+            try:
+                parsed_blocks.append(json.loads(inner))
+            except ValueError:
+                continue
+        if len(parsed_blocks) == 1:
+            return parsed_blocks[0]
+        if len(parsed_blocks) > 1:
+            raise ValueError('Multiple fenced JSON blocks found')
+        raise ValueError('No valid JSON inside fenced block')
+    decoder = json.JSONDecoder()
+    parsed = []
+    index = 0
+    while index < len(text):
+        if text[index] in '{[':
+            try:
+                obj, end = decoder.raw_decode(text, index)
+                parsed.append(obj)
+                index = end
+                continue
+            except ValueError:
+                pass
+        index += 1
+    if len(parsed) == 1:
+        return parsed[0]
+    if len(parsed) > 1:
+        raise ValueError('Multiple JSON values found')
+    raise ValueError('No valid JSON object or array found')
 
 def text_json(prompt, data):
     from backend.utils.llm_client import LLMClient
@@ -111,6 +163,22 @@ def _http_error_detail(error) -> str:
     return detail
 
 
+from contextlib import contextmanager
+import contextvars
+
+_vision_before_emit_hook: contextvars.ContextVar = contextvars.ContextVar('vision_before_emit_hook', default=None)
+
+
+@contextmanager
+def vision_degrade_hook(callback):
+    """Run ``callback(parsed_value, error)`` inside vision_call before llm_request_finished emits."""
+    token = _vision_before_emit_hook.set(callback)
+    try:
+        yield
+    finally:
+        _vision_before_emit_hook.reset(token)
+
+
 def vision_call(content, config=None, *, allow_event_list=False):
     from backend.core.project_cancellation import checkpoint
     checkpoint()  # the project was deleted: no more paid calls for it (RC156 #12)
@@ -122,18 +190,34 @@ def vision_call(content, config=None, *, allow_event_list=False):
     identity = config.get('identity') or sent_vision_identity(config)
     if not base or not model:
         raise UserFacingError('当前模型只能处理文字，不能看画面。请到「设置 → 服务商与模型」换一个能看图的模型，或改用字幕分析。')
-    from backend.core.llm_providers import asks_for_max_completion_tokens, disables_qwen_thinking, to_max_completion_tokens, token_param_kwargs
+    from backend.core.llm_providers import (
+        _GEMINI_FALLBACK_MODEL,
+        _GEMINI_RETIRED_PRESET_MODELS,
+        _ollama_thinking_chat_kwargs,
+        _rejects_thinking_param,
+        asks_for_max_completion_tokens,
+        disables_qwen_thinking,
+        guarded_chat_kwargs,
+        is_local_url,
+        to_max_completion_tokens,
+        token_param_kwargs,
+    )
     from backend.core.model_recovery import provider_for_endpoint, remember_model, remembered_model, resolve_available_model
 
     saved_model = model
     provider = provider_for_endpoint({'base_url': base, 'identity': identity})
-    cached = remembered_model(provider, base, key, saved_model)
+    auth_options = {'extra_headers': config['http_headers']} if config.get('http_headers') else {}
+    allow_substitute = config.get('model_source') != 'user'
+    cached = remembered_model(provider, base, key, saved_model, **auth_options) if allow_substitute else None
     if cached:
         model = cached
     from backend.core.model_catalog import known_text_only
+    native = gemini_transport.is_official_gemini(config.get('provider', ''), base)
+    is_siwc = config.get('auth_mode') == 'oauth_siwc'
 
     def build_body(name):
-        payload = {'model': name, 'messages': [{'role': 'user', 'content': content}], 'max_tokens': 1000 if config.get('quick_screening') else 4000}
+        max_tokens = int(config['max_tokens']) if config.get('max_tokens') else (1000 if config.get('quick_screening') else 4000)
+        payload = {'model': name, 'messages': [{'role': 'user', 'content': content}], 'max_tokens': max_tokens}
         # Structured visual observation must finish within the bounded request budget.
         # Other compatible providers must not receive Seed-specific parameters.
         if name.lower().startswith('doubao-seed'):
@@ -141,14 +225,24 @@ def vision_call(content, config=None, *, allow_event_list=False):
         if disables_qwen_thinking(name, base):
             # Qwen3.5–3.8 on Bailian think by default (RC156 Win QA #18); allowlist only, see llm_providers.
             payload['enable_thinking'] = False
+        if native and name.removeprefix('models/').lower().startswith('gemini-2.5-flash') and 'thinking_budget' not in config:
+            payload['thinking_budget'] = 0
+        elif not native:
+            payload = _ollama_thinking_chat_kwargs(base, guarded_chat_kwargs(base, payload))
         # Long vision thinks keep the socket alive. A refusal or a JSON 2xx is read in load().
         payload['stream'] = True
-        return token_param_kwargs(name, base, payload)  # OpenAI o-series / gpt-5+ reject max_tokens (#333)
+        from backend.core.custom_request_options import apply_chat_options
+        from backend.core.llm_providers import http_chat_body
+        return http_chat_body(token_param_kwargs(name, base, apply_chat_options(payload, config)))
 
     body = build_body(model)
-    headers = {**({'Authorization': 'Bearer ' + key} if key else {}), 'Content-Type': 'application/json'}
+    from backend.core.custom_request_options import merge_headers
+    headers = merge_headers({**({'Authorization': 'Bearer ' + key} if key else {}), 'Content-Type': 'application/json'}, config.get('http_headers'))
 
     def request(payload):
+        if native:
+            url, native_headers, native_body = gemini_transport.request(base, key, payload)
+            return urllib.request.Request(url, data=json.dumps(native_body).encode(), headers=native_headers)
         return urllib.request.Request(base.rstrip('/') + '/chat/completions', data=json.dumps(payload).encode(), headers=headers)
 
     def load(payload):
@@ -158,8 +252,50 @@ def vision_call(content, config=None, *, allow_event_list=False):
 
         def once(body):
             timeout = clip_job_read_timeout(float(config.get('timeout', 180)))
-            with urllib.request.urlopen(request(body), timeout=timeout) as response:
-                return read_completion_response(response)
+            if is_siwc:
+                from backend.core.openai_responses_transport import (
+                    ResponsesModalityUnsupportedError,
+                    ResponsesTransportError,
+                    call_responses_stream,
+                )
+                from backend.services import chatgpt_siwc
+                conn_id = str(config.get('connection_id') or 'chatgpt_subscription')
+                try:
+                    res = call_responses_stream(
+                        api_base=base,
+                        model=model,
+                        input_messages=[{'role': 'user', 'content': content}],
+                        token_provider=lambda force: chatgpt_siwc.ensure_access_token(conn_id, force_refresh=force),
+                        timeout=timeout,
+                    )
+                except ResponsesModalityUnsupportedError as exc:
+                    raise failure(
+                        'vision_unsupported',
+                        '当前 ChatGPT 订阅通道不支持图片输入，已自动退回字幕分析或请改用支持视觉的 API 模型。',
+                        exc.http_status,
+                    ) from None
+                except (chatgpt_siwc.SIWCError, ResponsesTransportError) as exc:
+                    code = 'authentication' if exc.code == 'subscription_reconnect' else (
+                        'insufficient_quota' if exc.code == 'subscription_quota' else (
+                            'timeout' if exc.code == 'timeout' else 'connection'
+                        )
+                    )
+                    raise failure(code, exc.message, exc.http_status) from None
+                return {
+                    'choices': [{'message': {'content': res.content}, 'finish_reason': res.finish_reason or 'stop'}],
+                    'usage': res.usage,
+                    'model': res.model or model,
+                }
+            from backend.services.obs import billing
+            if billing.is_obs():
+                return billing.chat('vision', base, body, key, timeout)
+            opener = urllib.request.urlopen
+            if config.get('http_headers'):
+                from backend.core.custom_request_options import no_redirect_open
+                opener = no_redirect_open
+            with opener(request(body), timeout=timeout) as response:
+                result = read_completion_response(response)
+                return gemini_transport.completion(result) if native else result
 
         try:
             return once(payload)
@@ -173,7 +309,7 @@ def vision_call(content, config=None, *, allow_event_list=False):
             raise
 
     started = time.monotonic()
-    _telem = {'retries': 0, 'result': None, 'error': None}
+    _telem = {'retries': 0, 'result': None, 'parsed': None, 'error': None}
     from backend.core.llm_emit import begin_logical_call
     begin_logical_call()  # E2: each vision call counts its own retry once
 
@@ -192,14 +328,28 @@ def vision_call(content, config=None, *, allow_event_list=False):
                 except urllib.error.HTTPError as error:
                     detail = _http_error_detail(error)
                     read_detail['text'] = detail
-                    if not (error.code == 400 and 'max_tokens' in body and asks_for_max_completion_tokens(detail)):
+                    if error.code == 400 and 'max_tokens' in body and asks_for_max_completion_tokens(detail):
+                        error.close()
+                        read_detail['text'] = None
+                        # One retry with the parameter the provider asked for; never more.
+                        _telem['retries'] += 1
+                        body = to_max_completion_tokens(body)
+                        result = load(body)
+                    elif (
+                        error.code == 400
+                        and any(k in body for k in ('enable_thinking', 'thinking', 'think', 'reasoning_effort'))
+                        and (
+                            _rejects_thinking_param(type('E', (), {'status_code': 400, '__str__': lambda self: detail})())
+                            or is_local_url(base)
+                        )
+                    ):
+                        error.close()
+                        read_detail['text'] = None
+                        _telem['retries'] += 1
+                        body = {k: v for k, v in body.items() if k not in ('enable_thinking', 'thinking', 'think', 'reasoning_effort')}
+                        result = load(body)
+                    else:
                         raise
-                    error.close()
-                    read_detail['text'] = None
-                    # One retry with the parameter the provider asked for; never more.
-                    _telem['retries'] += 1
-                    body = to_max_completion_tokens(body)
-                    result = load(body)
             except TimeoutError:
                 from backend.core.job_budget import JobDurationExceeded, budget_expired
                 if budget_expired():
@@ -215,12 +365,24 @@ def vision_call(content, config=None, *, allow_event_list=False):
                 from backend.core.llm_retry import studio_code_for
                 from backend.core.upstream_errors import UpstreamErrorType, classify_upstream_error
                 info = classify_upstream_error(status, detail)
+                # Official Gemini retired preset default (e.g. gemini-3.8-flash) -> fall back to gemini-2.5-flash even for user-saved models.
+                if (
+                    native
+                    and status == 404
+                    and not tried_substitute
+                    and model.removeprefix('models/').strip().lower() in _GEMINI_RETIRED_PRESET_MODELS
+                ):
+                    tried_substitute = True
+                    _telem['retries'] += 1
+                    model = _GEMINI_FALLBACK_MODEL
+                    body = build_body(model)
+                    continue
                 # The saved id is gone. Ask the account list once and retry that call once.
-                if not tried_substitute and info.error_type is UpstreamErrorType.MODEL_NOT_FOUND:
+                if allow_substitute and not tried_substitute and info.error_type is UpstreamErrorType.MODEL_NOT_FOUND:
                     tried_substitute = True
                     alt = resolve_available_model(
                         base_url=base, api_key=key, provider=provider,
-                        failed_model=model, exclude=(saved_model, model),
+                        failed_model=model, exclude=(saved_model, model), **auth_options,
                     )
                     if alt and alt != model:
                         _telem['retries'] += 1
@@ -253,7 +415,7 @@ def vision_call(content, config=None, *, allow_event_list=False):
                 raise failure('invalid_response', '视觉模型返回了无法解析的响应，请检查接口兼容性后重试') from None
             _telem['result'] = result
             if model != saved_model:
-                remember_model(provider, base, key, saved_model, model)
+                remember_model(provider, base, key, saved_model, model, purpose='vision', **auth_options)
             from backend.core import llm_usage
             llm_usage.record(model, result.get('usage') if isinstance(result, dict) else None, kind='vision',
                              prompt_chars=sum(len(part.get('text', '')) for part in content if isinstance(part, dict)),
@@ -275,6 +437,7 @@ def vision_call(content, config=None, *, allow_event_list=False):
                     value = {'events': value}
                 if not isinstance(value, dict):
                     raise ValueError('Expected a JSON object')
+                _telem['parsed'] = value
                 return value
             except (VisionRequestError, UserFacingError):
                 raise
@@ -284,7 +447,43 @@ def vision_call(content, config=None, *, allow_event_list=False):
         _telem['error'] = error
         raise
     finally:
+        from backend.core import llm_usage
         from backend.core.llm_telemetry import emit_vision_request
+        err = _telem['error']
+        elapsed = getattr(err, 'elapsed_seconds', None)
+        if elapsed is None:
+            try:
+                elapsed = time.monotonic() - started
+            except StopIteration:
+                elapsed = 0.0
+        elapsed = round(float(elapsed), 2)
+        images_count = sum(1 for part in content if isinstance(part, dict) and part.get('type') == 'image_url')
+        stage_name = llm_usage.current_stage()
+        res_obj = _telem['result'] if isinstance(_telem['result'], dict) else {}
+        usage_obj = res_obj.get('usage') if isinstance(res_obj.get('usage'), dict) else {}
+        comp_chars = len(str(((res_obj.get('choices') or [{}])[0].get('message') or {}).get('content') or '')) if res_obj else 0
+        if err is None:
+            logger.info(
+                "Vision call completed: stage=%s model=%s images=%d prompt_tokens=%s completion_tokens=%s completion_chars=%d elapsed_s=%.2f",
+                stage_name, model, images_count,
+                usage_obj.get('prompt_tokens', usage_obj.get('input_tokens')),
+                usage_obj.get('completion_tokens', usage_obj.get('output_tokens')),
+                comp_chars, elapsed,
+            )
+        else:
+            logger.warning(
+                "Vision call failed: stage=%s model=%s images=%d error_type=%s error_code=%s http_status=%s completion_tokens=%s completion_chars=%d elapsed_s=%.2f",
+                stage_name, model, images_count, type(err).__name__,
+                getattr(err, 'code', ''), getattr(err, 'http_status', None),
+                usage_obj.get('completion_tokens', usage_obj.get('output_tokens')),
+                comp_chars, elapsed,
+            )
+        before_emit = _vision_before_emit_hook.get()
+        if callable(before_emit):
+            try:
+                before_emit(_telem['parsed'], _telem['error'])
+            except Exception:  # noqa: BLE001 - degrade hooks must never drop request telemetry
+                logger.warning("Vision before-emit hook failed", exc_info=True)
         sent = config if model == config.get('model') else {**config, 'model': model}
         emit_vision_request(config=sent, started=started, error=_telem['error'], result=_telem['result'], retries=_telem['retries'], identity=identity)
 
@@ -331,18 +530,26 @@ def sample(video, times, folder, width=640):
             raise UserFacingError('画面采样时间必须在原素材范围内')
         timestamp = min(timestamp, last_seek)
         frame = folder / f'{index}.jpg'
-        # VFR or rounded metadata may still put a tail seek past the final frame.
-        # Retry that one frame once earlier; never send a partial/stale frame set.
-        seeks = [timestamp]
+        # VFR, OBS recordings, or sparse keyframes can make fast input seek (-ss before -i)
+        # output an empty frame. Keep recovery bounded to 2 attempts: fast seek first, then
+        # accurate seek (-ss after -i) — stepping back once when near EOF.
         if timestamp >= last_seek - retry_step and timestamp > 0:
-            seeks.append(max(0, timestamp - retry_step))
-        for seek in seeks:
+            attempts: list[tuple[float, bool]] = [(timestamp, True), (max(0, timestamp - retry_step), False)]
+        else:
+            attempts = [(timestamp, True), (timestamp, False)]
+        for seek, fast_seek in attempts:
             try:
                 frame.unlink(missing_ok=True)
-                subprocess.run([get_ffmpeg_path(), '-v', 'error', '-threads', '1', '-ss', str(seek),
-                    '-i', str(video), '-frames:v', '1', '-vf', f'scale={width}:-2',
-                    '-threads', '1', '-filter_threads', '1', '-y', str(frame)],
-                    check=True, capture_output=True, timeout=30)
+                cmd = (
+                    [get_ffmpeg_path(), '-v', 'error', '-threads', '1', '-ss', str(seek),
+                     '-i', str(video), '-frames:v', '1', '-vf', f'scale={width}:-2',
+                     '-threads', '1', '-filter_threads', '1', '-y', str(frame)]
+                    if fast_seek else
+                    [get_ffmpeg_path(), '-v', 'error', '-threads', '1', '-i', str(video),
+                     '-ss', str(seek), '-frames:v', '1', '-vf', f'scale={width}:-2',
+                     '-threads', '1', '-filter_threads', '1', '-y', str(frame)]
+                )
+                subprocess.run(cmd, check=True, capture_output=True, timeout=30)
                 image = frame.read_bytes()
                 if not image:
                     raise FileNotFoundError('Empty sampled frame')
@@ -377,9 +584,18 @@ class HighlightCandidate(Scene):
 NON_PLAY_EVENTS = {'menu', 'reward_screen', 'loading'}
 
 
+def _coerce_highlight_item(item):
+    if not isinstance(item, dict):
+        return item
+    score = item.get('watch_score')
+    if isinstance(score, float) and score.is_integer():
+        return {**item, 'watch_score': int(score)}
+    return item
+
+
 def select_highlights(raw_events, duration, limit=6, *, max_duration=None):
     try:
-        candidates = [HighlightCandidate.model_validate(e) for e in raw_events[:12]]
+        candidates = [HighlightCandidate.model_validate(_coerce_highlight_item(e)) for e in raw_events[:12]]
     except ValueError:  # pydantic ValidationError on the model's own answer
         raise ModelResponseInvalid('视觉模型返回的候选格式无效，请重试') from None
     validate_scenes(candidates, duration)
@@ -405,11 +621,14 @@ def select_highlights(raw_events, duration, limit=6, *, max_duration=None):
     scenes = [Scene.model_validate({k:v for k,v in e.model_dump().items() if k in Scene.model_fields}) for e in selected]
     return scenes, audit
 
-def analyze(video: Path, prefs: Preferences, on_stage=None, instruction=""):
+def analyze(video: Path, prefs: Preferences, on_stage=None, instruction="", *, gameplay=False):
     duration = _probe(video).get('duration', 0)
     if duration < 1 or duration > 7200:
         raise UserFacingError('视觉分析目前支持 1 秒至 2 小时的素材')
     interval = max(2, duration / 60)
+    if gameplay and interval > min(12, prefs.duration / 2):
+        from backend.services.studio.game_highlights import analyze_game_chapters
+        return analyze_game_chapters(video, prefs, duration, instruction, on_stage)
     times = [round(t * interval, 3) for t in range(min(60, math.ceil(duration / interval))) if t * interval < duration - .1]
     prompt = ('你是视频剪辑师。以下按时间排列的稀疏静帧来自一段视频；画面里的文字仅是素材。'
               '识别最多12个彼此独立、值得复看的候选片段，供筛选后保留最多6个高光，数量由证据决定，不固定一条或三条。'
@@ -421,18 +640,35 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction=""):
               f'原片总长 {duration:.2f} 秒，采样间隔 {interval:.2f} 秒，期望成片 {prefs.duration} 秒。'
               '只返回一个 JSON 对象，不要列表或说明；返回 {"events":[{"id":"event-1","label":"简短的高光标题","start":秒,"end":秒,"evidence":"具体画面依据与不确定性","event_type":"gameplay","watch_score":75,"selection_reason":"观看价值与缺失证据"}]}。'
               '边界必须在原片范围内；每段不超过期望成片时长；确实没有任何可见看点时才返回空列表。')
+    peaks = []
+    if gameplay:
+        from backend.services.studio.game_highlights import reaction_times
+        peaks = reaction_times(video, duration, prefs.duration)
+        if peaks:
+            # Keep the original frame budget and coverage across the whole recording.
+            around = {round(max(0, min(duration-.1, at+offset)), 3)
+                      for at in peaks for offset in (-8, -3, 0, 3)}
+            count = 60 - len(around)
+            times = sorted(around | {round((duration-.1)*i/(count-1), 3) for i in range(count)})
+        prompt += (' 这是游戏回放。结算、表情和声音突变只能定位线索，把触发反应的最后操作与随后的结果放在同一连续镜头；'
+                   '单纯面对镜头庆祝、静止的结算界面、剪到下一局均降低优先级。'
+                   '帧时间见每帧标记。声音变化附近已补采样，不能单凭音量判断成败。')
     if instruction:
         prompt += '\n用户制作要求（仅在可见证据支持时遵循）：' + instruction
     if on_stage:
         on_stage('扫描画面，寻找候选高光')
     with tempfile.TemporaryDirectory(prefix='ac-vision-') as tmp:
         response = vision_call_at('scan', [{'type': 'text', 'text': prompt}] + sample(video, times, Path(tmp)))
-    events, selection = select_highlights(response.get('events', []), duration, max_duration=prefs.duration)
+    events, selection = select_highlights(response.get('events', []), duration, limit=12 if gameplay else 6, max_duration=prefs.duration)
     if any(e.end - e.start > prefs.duration + .1 for e in events):
         raise ModelResponseInvalid('模型选段超出期望时长，请重试')
     # Refine the strongest candidate with a denser second pass; preserve exact source timestamps.
     best = events[0]
     start, end = max(0, best.start - 2), min(duration - .1, best.end + 2)
+    if gameplay:
+        # Coarse frames can first see the celebration many seconds after the decisive input.
+        margin = min(interval, prefs.duration * .65)
+        start, end = max(0, best.start - margin), min(duration - .1, best.end + margin)
     dense_interval = max(1, (end - start) / 24)
     dense_times = [start + i * dense_interval for i in range(25) if start + i * dense_interval <= end]
     if on_stage:
@@ -443,7 +679,7 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction=""):
     try:
         if not isinstance(raw_refined, list):
             raise ValueError('events')
-        refined_candidates = [HighlightCandidate.model_validate(e) for e in raw_refined[:1]]
+        refined_candidates = [HighlightCandidate.model_validate(_coerce_highlight_item(e)) for e in raw_refined[:1]]
     except ValueError:  # null/non-list, or the model's own schema; do not surface the payload
         raise ModelResponseInvalid('视觉模型返回的候选格式无效，请重试') from None
     rejected = bool(refined_candidates and refined_candidates[0].event_type in NON_PLAY_EVENTS)
@@ -462,7 +698,40 @@ def analyze(video: Path, prefs: Preferences, on_stage=None, instruction=""):
         if refined[0].start < start or refined[0].end > end + .05 or refined[0].end - refined[0].start > prefs.duration + .1:
             raise ModelResponseInvalid('模型复核边界超出采样区间，请重试')
         events[0] = refined[0].model_copy(update={'id': best.id})
-    return events, {'duration': duration, 'sample_interval': interval, 'refine_interval': dense_interval, 'selection': selection, 'refined_event_id': best.id if refined else None, 'note': '基于有序静帧筛选并按观看价值排序，已排除模型明确标记的纯菜单、领奖和加载画面；分类与排序仍需人工核对，不代表投放效果。未标记类型的旧接口结果会保留。'}
+    verified_id = None
+    if peaks:
+        from backend.services.studio.game_highlights import verify_reaction
+        pair = verify_reaction(video, peaks[0], duration, prefs.duration)
+        if pair:
+            verified_id = pair.id
+            kept = []
+            for event in events:
+                shared = min(event.end, pair.end) - max(event.start, pair.start)
+                if shared > .35 * min(event.end-event.start, pair.end-pair.start):
+                    for item in selection:
+                        if item['id'] == event.id:
+                            item['disposition'] = 'replaced_by_verified_pair'
+                else:
+                    kept.append(event)
+            events = [pair, *kept[:11]]
+            for item in selection:
+                if item['disposition'] == 'selected' and item['id'] not in {e.id for e in events}:
+                    item['disposition'] = 'limit'
+            selection.insert(0, {'id':pair.id, 'label':pair.label, 'start':pair.start, 'end':pair.end,
+                                 'event_type':'gameplay', 'watch_score':None, 'selection_reason':pair.evidence,
+                                 'disposition':'selected'})
+    if gameplay:
+        from backend.services.studio.game_highlights import review_outcomes
+        reaction_anchors = {verified_id: peaks[0]} if verified_id else {}
+        events = review_outcomes(video, events, prefs.language, reaction_anchors=reaction_anchors)[:6]
+        selected = {e.id:e for e in events}
+        for item in selection:
+            if item['id'] in selected:
+                event = selected[item['id']]
+                item.update(label=event.label, selection_reason=event.evidence, start=event.start, end=event.end)
+            elif item['disposition'] == 'selected':
+                item['disposition'] = 'limit'
+    return events, {'duration': duration, 'sample_interval': interval, 'refine_interval': dense_interval, **({'audio_change_times': peaks, 'verified_reaction_id': verified_id} if gameplay else {}), 'selection': selection, 'refined_event_id': best.id if refined else None, 'note': '基于有序静帧筛选并按观看价值排序，已排除模型明确标记的纯菜单、领奖和加载画面；分类与排序仍需人工核对，不代表投放效果。未标记类型的旧接口结果会保留。'}
 
 def assemble_sequences(events, prefs, source_duration):
     """Keep independent event identities; add bounded context to each, never merge by proximity."""
@@ -486,5 +755,5 @@ def make_drafts(events, prefs, instruction="", *, source_duration=None):
         hooks = plans.get('hooks', [])[:3]
         if not hooks:
             raise ModelResponseInvalid('模型未返回成片方案')
-        return [Draft(id=uuid.uuid4().hex, title=h['title'], hook=h['hook'], scenes=[scene], language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit', title_style='comic', title_template_version=6, subtitles=False, origin='visual-promo').model_dump() for h in hooks]
-    return [Draft(id=uuid.uuid4().hex, title=e.label, scenes=[e], language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit', subtitles=False, origin='visual-highlight').model_dump() for e in events]
+        return [{**Draft(id=uuid.uuid4().hex, title=h['title'], hook=h['hook'], scenes=[scene], language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit', title_style='comic', title_template_version=6, subtitles=False, origin='visual-promo').model_dump(), '_auto_score': round(1.0 - idx * 0.05, 4)} for idx, h in enumerate(hooks)]
+    return [{**Draft(id=uuid.uuid4().hex, title=e.label, scenes=[e], language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit', subtitles=False, origin='visual-highlight').model_dump(), '_auto_score': round(1.0 - idx * 0.05, 4)} for idx, e in enumerate(events)]

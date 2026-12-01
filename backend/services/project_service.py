@@ -23,6 +23,25 @@ from ..schemas.task import TaskStatus
 logger = logging.getLogger(__name__)
 
 
+def _input_metadata(source_url):
+    """Record link versus local file without changing how the video is imported."""
+    if isinstance(source_url, str) and source_url.strip():
+        return {"source_url": source_url.strip(), "input_origin": "link"}
+    return {"source_url": None, "input_origin": "file"}
+
+
+def _remember_input_origin(project) -> None:
+    meta = getattr(project, "project_metadata", None) or {}
+    origin = meta.get("input_origin")
+    if origin not in {"link", "file"}:
+        return
+    try:
+        from backend.services.diagnostics.source import record_input_origin
+        record_input_origin(str(project.id), origin, source_url=meta.get("source_url"))
+    except Exception:  # noqa: BLE001 - a diagnostics note must not block project creation
+        logger.warning("input origin was not recorded", exc_info=True)
+
+
 class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectResponse]):
     """Project service with business logic."""
     
@@ -31,8 +50,17 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
         super().__init__(repository)
         self.db = db
     
-    def create_project(self, project_data: ProjectCreate) -> Project:
-        """Create a new project with business logic."""
+    def create_project(self, project_data: ProjectCreate, *, project_id: Optional[str] = None) -> Project:
+        """Create a project; a keyed import may bind its existing unique primary key."""
+        fields = self.project_fields(project_data)
+        if project_id is not None:
+            fields['id'] = project_id
+        project = self.create(**fields)
+        _remember_input_origin(project)
+        return project
+
+    @staticmethod
+    def project_fields(project_data: ProjectCreate) -> dict:
         # Convert Pydantic schema to dict for repository
         project_dict = project_data.model_dump()
         
@@ -44,10 +72,10 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
             "status": "pending",  # 默认状态为 pending
             "video_path": project_dict.get("source_file"),  # Map source_file to video_path
             "processing_config": project_dict.get("settings", {}),  # Map settings to processing_config
-            "project_metadata": {"source_url": project_dict.get("source_url")}  # Map source_url to metadata
+            "project_metadata": _input_metadata(project_dict.get("source_url"))
         }
         
-        return self.create(**orm_data)
+        return orm_data
     
     def update_project(self, project_id: str, project_data: ProjectUpdate) -> Optional[Project]:
         """Update a project with business logic."""
@@ -77,7 +105,7 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
         if str(status_value).lower() != "failed":
             return None, None
         config = getattr(project, 'processing_config', None) or {}
-        if config.get('smart_import') and config.get('studio_generation_status') in ('failed', 'partial'):
+        if config.get('studio_generation_status') in ('failed', 'partial'):
             # Studio-managed runs mirror their own reason; a Task row may be from an older run
             # or carry nothing when the render (not the pipeline) failed (RC156 #13).
             message = config.get('studio_generation_error')
@@ -169,8 +197,22 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
         if filters:
             filter_data = filters.model_dump()
             filter_dict = {k: v for k, v in filter_data.items() if v is not None}
-        
-        items, pagination_response = self.get_paginated(pagination, filter_dict)
+
+        skip = (pagination.page - 1) * pagination.size
+        items, total = self.repository.list_paginated(
+            skip=skip,
+            limit=pagination.size,
+            filters=filter_dict or None,
+        )
+        pages = (total + pagination.size - 1) // pagination.size if pagination.size else 0
+        pagination_response = PaginationResponse(
+            page=pagination.page,
+            size=pagination.size,
+            total=total,
+            pages=pages,
+            has_next=pagination.page < pages,
+            has_prev=pagination.page > 1,
+        )
         
         # Convert to response schemas
         project_responses = []
@@ -181,6 +223,10 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
             from ..models.task import Task
             
             project_id = str(project.id)
+            config = project.processing_config or {}
+            if (project.status == ProjectStatus.FAILED and not (config.get('smart_import') or {}).get('auto_start')
+                    and ('smart_import' in config or (config.get('creative') or {}).get('goal') in ('highlight', 'promo'))):
+                sync_project_completion(project_id, self.db)
             total_clips = self.db.query(Clip).filter(Clip.project_id == project_id).count()
             completed_variants = (project.processing_config or {}).get('studio_completed_variant_count', 0)
             if isinstance(completed_variants, int):
@@ -264,17 +310,15 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
         """将UTC时间转换为本地时间（SQLite存储时丢失了时区信息）"""
         if dt is None:
             return None
-        
-        from datetime import datetime, timezone
-        import pytz
-        
-        # 由于SQLite存储时丢失了时区信息，我们假设这些时间是UTC时间
-        # 将其转换为本地时间
-        local_tz = pytz.timezone('Asia/Shanghai')
-        utc_time = dt.replace(tzinfo=timezone.utc)
-        local_time = utc_time.astimezone(local_tz)
-        
-        return local_time
+
+        from datetime import timedelta, timezone
+
+        # Asia/Shanghai has been a fixed UTC+8 offset since 1991; avoid pytz
+        # zoneinfo file lookups that can raise UnknownTimeZoneError on Windows
+        # portable builds (PYTHON-FASTAPI-8A / 8B).
+        local_tz = timezone(timedelta(hours=8))
+        utc_time = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        return utc_time.astimezone(local_tz)
     
     def delete_project_with_files(self, project_id: str) -> bool:
         """
@@ -343,6 +387,14 @@ class ProjectService(BaseService[Project, ProjectCreate, ProjectUpdate, ProjectR
                     self.db.query(Collection).filter(Collection.project_id == project_id).delete()
                     logger.info(f"删除项目 {project_id} 的 {collection_count} 个合集")
                 
+                # Erase cached transcripts/model replies together with the project.
+                from backend.services.obs.billing import is_obs
+                if is_obs(project_id) or (project.processing_config or {}).get('import_source') == 'obs':
+                    from backend.services.obs.models import ObsCall, ObsCapture, ObsReplayFile
+                    capture_ids = self.db.query(ObsCapture.id).filter_by(project_id=project_id)
+                    self.db.query(ObsReplayFile).filter(ObsReplayFile.capture_id.in_(capture_ids)).delete(synchronize_session=False)
+                    self.db.query(ObsCall).filter_by(project_id=project_id).delete()
+                    self.db.query(ObsCapture).filter_by(project_id=project_id).update({'path': '', 'status': 'deleted'})
                 # 4. 删除项目记录
                 self.db.query(Project).filter(Project.id == project_id).delete()
                 logger.info(f"删除项目 {project_id} 记录")

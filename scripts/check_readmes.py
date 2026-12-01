@@ -10,14 +10,19 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    "README.md", "README-EN.md", "README-JA.md", "README-KO.md",
-    "README-ES.md", "README-PT.md", "README-RU.md", "README-FR.md",
+    "README.md",
+    "docs/i18n/README-ZH.md", "docs/i18n/README-ZH-TW.md", "docs/i18n/README-JA.md", "docs/i18n/README-KO.md",
+    "docs/i18n/README-ES.md", "docs/i18n/README-PT.md", "docs/i18n/README-RU.md", "docs/i18n/README-FR.md",
+    "docs/i18n/README-ID.md", "docs/i18n/README-TR.md", "docs/i18n/README-VI.md", "docs/i18n/README-DE.md",
+    "docs/i18n/README-IT.md", "docs/i18n/README-PL.md", "docs/i18n/README-TH.md", "docs/i18n/README-NL.md",
+    "docs/i18n/README-UK.md", "docs/i18n/README-HI.md", "docs/i18n/README-AR.md",
 )
 GUIDES = (
-    "DOCKER.md", "docs/DOCKER.en.md", "docs/README.md", "docs/i18n.md",
+    "docs/DOCKER.md", "docs/DOCKER.en.md", "docs/README.md", "docs/i18n.md",
     "docs/USER_INSTALLATION_GUIDE.md", "docs/USER_INSTALLATION_GUIDE.en.md",
     "docs/FAQ.md", "docs/FAQ.en.md", "docs/images/README.md",
-    "CONTRIBUTING.md", "docs/MULTI_LLM_PROVIDER_GUIDE.md",
+    "CONTRIBUTING.md", "CODE_SIGNING.md", "TRANSLATING.md", "docs/MULTI_LLM_PROVIDER_GUIDE.md",
+    "docs/MCP.en.md", "docs/MCP.ja.md", "docs/MCP.ko.md", "docs/MCP.es.md", "docs/MCP.de.md",
     "docs/INFISTAR_SETUP.md", "docs/INFISTAR_SETUP.en.md",
     "docs/88API_SETUP.md", "docs/88API_SETUP.en.md",
     "docs/research/2026-10-what-drives-views/README.md",
@@ -88,8 +93,13 @@ def main() -> int:
         if len(re.findall(r"^```", content, re.MULTILINE)) != 2 * len(blocks):
             errors.append(f"{name}: unbalanced code fences")
         links = collect_links(content)
-        for other in FILES:
-            if other != name and other not in links:
+        resolved_links = {
+            (path.parent / unquote(urlsplit(link).path)).resolve()
+            for link in links
+            if not urlsplit(link).scheme and not urlsplit(link).netloc and urlsplit(link).path
+        }
+        for other, other_path in files.items():
+            if other != name and other_path.resolve() not in resolved_links:
                 errors.append(f"{name}: missing language link to {other}")
         for link in links:
             url = urlsplit(link)

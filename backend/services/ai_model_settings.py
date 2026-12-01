@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from backend.core.path_utils import get_data_directory
+from backend.core.custom_request_options import CustomRequestOptions, request_options
 from backend.services.model_settings_source import (
     NOTICE_PRESET_UPDATED,
     NOTICE_PURPOSE_RESET,
@@ -82,7 +83,12 @@ class CustomModelOffer(BaseModel):
         return self
 
 
-class Connection(BaseModel):
+class FailedModelCheck(BaseModel):
+    purpose: Scenario
+    model: str = Field(min_length=1, max_length=200)
+
+
+class Connection(CustomRequestOptions):
     # hide_input_in_errors: str(ValidationError) otherwise keeps the tail of a long api_key.
     model_config = ConfigDict(extra='ignore', hide_input_in_errors=True)
     id: str = Field(min_length=1, max_length=100)
@@ -95,6 +101,7 @@ class Connection(BaseModel):
     image_base_url: str = ''
     validation_status: Literal['ok', 'failed', 'unchecked', 'transient'] = 'unchecked'
     validation_error_type: str = ''
+    failed_model_checks: list[FailedModelCheck] = Field(default_factory=list, max_length=2000)
     # 1.5.9 3B: ISO timestamp when insufficient_quota last hit; cleared on a successful connection test.
     quota_exhausted_at: str | None = None
     # F2 trial-run card state (F5 import area reads the same fields).
@@ -111,6 +118,8 @@ class Connection(BaseModel):
     custom_models: list[CustomModelOffer] = Field(default_factory=list, max_length=200)
     # OhMyGame-style visibility whitelist. None = never edited: the UI enables a small recommended set.
     enabled_model_ids: list[str] | None = Field(default=None, max_length=2000)
+    # Runtime vision capability probe result for OAuth subscription connections (None = unchecked).
+    supports_vision: bool | None = None
 
     @field_validator('enabled_model_ids')
     @classmethod
@@ -123,7 +132,7 @@ class Connection(BaseModel):
     @classmethod
     def provider_supported(cls, value):
         from backend.core.cloud_presets import CLOUD_PRESETS
-        if value not in {'dashscope', 'openai', 'compatible', 'gemini', 'siliconflow', 'ollama', 'lmstudio', *CLOUD_PRESETS}:
+        if value not in {'dashscope', 'openai', 'chatgpt_subscription', 'compatible', 'gemini', 'siliconflow', 'ollama', 'lmstudio', *CLOUD_PRESETS}:
             raise ValueError('请选择支持的服务类型；自定义服务请选择 OpenAI 兼容')
         return value
 
@@ -200,6 +209,10 @@ class Connection(BaseModel):
 
     @model_validator(mode='after')
     def infer_url_source(self):
+        # Older clients recorded model-specific failures against the entire account.
+        if self.validation_status == 'failed' and self.validation_error_type in ('model_not_found', 'permission_denied'):
+            self.validation_status = 'unchecked'
+            self.validation_error_type = ''
         if self.base_url_source is None:
             self.base_url_source = infer_base_url_source(self.provider, self.base_url)
         return self
@@ -254,6 +267,8 @@ class Transcription(BaseModel):
 class ModelSettings(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     _migration_warnings: list[str] = PrivateAttr(default_factory=list)
+    revision: int = Field(default=0, ge=0)
+    field_revisions: dict[str, int] = Field(default_factory=dict)
     version: Literal[1] = 1
     connections: list[Connection] = Field(default_factory=list, max_length=100)
     seen_notices: list[str] = Field(default_factory=list)
@@ -264,11 +279,13 @@ class ModelSettings(BaseModel):
     cover: Assignment | None = None
     transcription: Transcription | None = None
     cover_enabled: bool = False
+    prefer_local_cover: bool = False  # Explicit choice, independent of image model availability.
     # Explicit "cover follows analysis". None only while reading a document written before the
     # flag existed: a cover on the analysis connection was the old "follow", anything else is
     # independent. Following covers move with analysis; independent ones never change provider.
     cover_follows_analysis: bool | None = None
-    allow_send_frame: bool = False
+    cover_design_mode: Literal["crop_grade_text_only","editorial_edit"] = "crop_grade_text_only"
+    allow_send_frame: bool = True
     # 1 = saved by 1.5+, where AI covers are an explicit choice. 1.4 switched them on by itself at
     # first setup, and 1.5 generates one per output in the background (billed), so a file 1.4 wrote
     # reads with AI covers off; the chosen model stays, one click turns them back on.
@@ -292,6 +309,9 @@ class ModelSettings(BaseModel):
         warnings: list[str] = []
         if isinstance(data, dict):
             data, warnings = annotate_document(data)
+            cover = data.get('cover')
+            if isinstance(cover, dict) and isinstance(cover.get('model'), str) and not cover['model'].strip():
+                data['cover'] = None
         settings = handler(data)
         if warnings:
             settings._migration_warnings = list(dict.fromkeys([*settings._migration_warnings, *warnings]))
@@ -309,17 +329,17 @@ class ModelSettings(BaseModel):
             connection = next((c for c in self.connections if c.id == self.transcription.connection_id), None)
             if not connection:
                 raise ValueError('转写模型引用的服务已被移除')
-            from backend.core.asr_model_catalog import adapter
-            if not adapter(connection.provider, self.transcription.model):
-                raise ValueError('该 ASR 模型的字幕时间戳接口尚未适配，请选择其他转写模型')
         if self.cover_follows_analysis is None:
             self.cover_follows_analysis = bool(
                 self.cover and self.analysis and self.cover.connection_id == self.analysis.connection_id)
         if (self.cover_follows_analysis and self.cover and self.analysis
                 and self.cover.connection_id != self.analysis.connection_id):
             raise ValueError('跟随分析的封面必须使用分析服务连接')
-        if self.cover_enabled and not self.cover:
-            raise ValueError('请选择封面生图模型')
+        if 'cover_enabled' not in self.model_fields_set and self.cover and not self.prefer_local_cover:
+            self.cover_enabled = True
+        if not self.cover:
+            self.cover_enabled = False
+            self.cover_follows_analysis = False
         if self.analysis_mode == 'subtitle':
             self.allow_visual_screening = False
         return self
@@ -361,6 +381,9 @@ def load(*, persist_migration: bool = False) -> ModelSettings | None:
             _atomic_write_json(target, raw)
         if settings.cover_choice_version < COVER_CHOICE_VERSION and settings.cover_enabled:
             settings = settings.model_copy(update={'cover_enabled': False})
+        if 'prefer_local_cover' not in raw and settings.cover and not settings.cover_enabled:
+            # Older documents cannot distinguish a user's Off choice from a preset saved as Off.
+            settings = settings.model_copy(update={'prefer_local_cover': True})
         return settings
 
 
@@ -394,15 +417,42 @@ def connection_for(settings: ModelSettings, assignment: Assignment) -> Connectio
     return connection
 
 
+def failed_check(connection: Connection, purpose: Scenario, model: str) -> bool:
+    return failure_scope(connection, purpose, model) is not None
+
+
+def failure_scope(connection: Connection, purpose: Scenario, model: str) -> str | None:
+    if connection.validation_status == 'failed':
+        return 'validation_failed'
+    if any(check.purpose == purpose and check.model == model for check in connection.failed_model_checks):
+        return 'model_validation_failed'
+    return None
+
+
+def transcription_needs_repair(settings: ModelSettings) -> bool:
+    from backend.core.asr_model_catalog import adapter
+    choice = settings.transcription
+    if not choice or choice.provider != 'cloud':
+        return False
+    connection = next((c for c in settings.connections if c.id == choice.connection_id), None)
+    return not connection or not adapter(connection.provider, choice.model)
+
+
 def ensure_runtime_bindings(settings: ModelSettings, *, require_vision: bool = False) -> None:
     """A lost explicit assignment is never consent to borrow another provider."""
     if {'analysis_configuration_invalid', 'vision_configuration_invalid'} & set(settings._migration_warnings):
         raise ValueError('分析或视觉模型引用的服务连接已缺失或配置无效，请到「设置 → 服务商与模型」修复并保存后再生成。')
-    for binding in (settings.analysis, settings.vision):
-        if binding is not None:
-            connection = connection_for(settings, binding)
-            if connection.validation_status == 'failed' and (binding is settings.analysis or settings.analysis_mode == 'visual' or require_vision):
-                raise ValueError('当前模型连接未通过校验。请到「设置 → 服务商与模型」修复密钥或地址后再生成。')
+    for purpose, binding in (('analysis', settings.analysis), ('vision', vision_follow_binding(settings))):
+        if not binding:
+            continue
+        connection = connection_for(settings, binding)
+        required = purpose == 'analysis' or require_vision or settings.analysis_mode == 'visual'
+        if required:
+            failure = failure_scope(connection, purpose, binding.model)
+            if failure == 'model_validation_failed':
+                raise ValueError(f'型号 {binding.model} 未通过校验，请更换型号或重新测试。')
+            if failure:
+                raise ValueError('当前模型连接未通过校验。请到「设置 → 服务商与模型」检查密钥或接口地址。')
 
 
 def require_analysis(settings: ModelSettings) -> Assignment:
@@ -413,6 +463,15 @@ def require_analysis(settings: ModelSettings) -> Assignment:
 
 
 def chat_endpoint(connection: Connection, model: str) -> dict:
+    if connection.provider == 'chatgpt_subscription':
+        from backend.services import chatgpt_siwc
+        return {
+            'base_url': chatgpt_siwc.get_config().api_base,
+            'api_key': '',
+            'model': model,
+            'auth_mode': 'oauth_siwc',
+            'connection_id': connection.id,
+        }
     from backend.core.provider_endpoint import locked_chat_url, normalize_provider_base_url, official_chat_url
     locked = locked_chat_url(connection.provider, connection.base_url)
     # The live catalog lock preserves accepted hosts and schemes, regardless of
@@ -431,7 +490,7 @@ def chat_endpoint(connection: Connection, model: str) -> dict:
         # Other hosts (a relay or proxy someone set up in 1.4) are used exactly as entered.
         host = base.rstrip('/').removesuffix('/compatible-mode/v1').removesuffix('/api/v1')
         base = host + '/compatible-mode/v1'
-    return {'base_url': base, 'api_key': connection.api_key or '', 'model': model}
+    return {'base_url': base, 'api_key': connection.api_key or '', 'model': model, **request_options(connection)}
 
 
 def image_endpoint(connection: Connection) -> dict:
@@ -455,29 +514,23 @@ def image_endpoint(connection: Connection) -> dict:
 
 
 def capability(settings: ModelSettings, assignment: Assignment) -> str | None:
-    """The one capability answer for a binding: readiness, the pipeline, save checks and
-    the settings list all use this. A name classified as text-only stays text even when
-    a live list or an explicit multimodal flag says otherwise. Other explicit
-    multimodal/text choices win; auto asks the provider and catalog metadata first,
-    then (for named providers, not a generic compatible gateway) the model-name rules
-    in supports_vision (gpt-5.x, gpt-6.x, o1/o3/o4-mini ...). auto never turns an
-    unknown name into "text": it stays None, which simply means "not confirmed to see images"."""
+    """Resolve an explicit choice or discover capabilities for the selected account.
+    Unrecognized models keep an unknown capability until the user declares a purpose.
+    """
     from backend.core.model_catalog import known_text_only
     if known_text_only(assignment.model):
+        return 'text'
+    connection = connection_for(settings, assignment)
+    if connection and connection.provider == 'chatgpt_subscription':
+        if assignment.capability != 'auto':
+            return assignment.capability
+        if connection.supports_vision is True:
+            return 'multimodal'
         return 'text'
     if assignment.capability != 'auto':
         return assignment.capability
     from backend.core.model_registry import lookup_capability
-    known = lookup_capability(connection_for(settings, assignment), assignment.model)
-    if known:
-        return known
-    connection = connection_for(settings, assignment)
-    if connection is None or connection.provider == 'compatible':
-        # A self-hosted "compatible" gateway can alias any name; keep requiring
-        # provider metadata or an explicit choice there.
-        return None
-    from backend.core.model_catalog import supports_vision
-    return 'multimodal' if supports_vision(assignment.model) else None
+    return lookup_capability(connection, assignment.model) if connection else None
 
 
 def sees_images(settings: ModelSettings, assignment: Assignment | None) -> bool:
@@ -518,8 +571,26 @@ def vision_endpoint(settings: ModelSettings) -> dict | None:
     return chat_endpoint(connection_for(settings, binding), binding.model)
 
 
+def _substitution_notice(settings: ModelSettings, purpose: str) -> dict | None:
+    from backend.core.model_recovery import analysis_catalog, substitution_notice
+    from backend.services.studio.failure_identity import connection_identity
+    binding = settings.analysis if purpose == 'analysis' else vision_follow_binding(settings)
+    if not binding or binding.model_source != 'preset':
+        return None
+    try:
+        connection = connection_for(settings, binding)
+        endpoint = chat_endpoint(connection, binding.model)
+    except ValueError:
+        return None  # An incomplete endpoint can still be opened and repaired in Settings.
+    provider = analysis_catalog(identity=connection_identity(connection, binding.model),
+                                base_url=endpoint['base_url'], named=[connection.provider])
+    notice = substitution_notice(purpose, provider, endpoint['base_url'], endpoint['api_key'], binding.model,
+                                 **({'extra_headers': connection.http_headers} if connection.http_headers else {}))
+    return {**notice, 'connection_id': connection.id} if notice else None
+
+
 def public(settings: ModelSettings) -> dict:
-    value = settings.model_dump()
+    value = settings.model_dump(exclude={'field_revisions'})
     notices = [item for item in settings._migration_warnings if item not in settings.seen_notices]
     update_available = preset_update_available(settings)
     value['catalog_version'] = current_catalog_version()
@@ -532,40 +603,65 @@ def public(settings: ModelSettings) -> dict:
         from backend.core.desktop_config import get_desktop_config
         previous = get_desktop_config().speech_recognition.whisper_config.model_name
         try:
-            value['transcription'] = Transcription(model=previous).model_dump()
+            value['transcription'] = Transcription(model=previous, model_source='preset' if previous == 'base' else 'user').model_dump()
         except ValidationError:
             value['transcription'] = Transcription().model_dump()
             value.setdefault('migration_warnings', []).append('transcription_configuration_invalid')
+    value['transcription_needs_repair'] = transcription_needs_repair(settings)
     value['saved'] = path().exists() and 'settings_configuration_invalid' not in settings._migration_warnings
-    if settings.analysis and settings.analysis.model:
-        from backend.core.model_recovery import substitution_notices
-        pending = [
-            item for item in substitution_notices('analysis')
-            if item['saved_model'] == settings.analysis.model and item['replacement'] != settings.analysis.model
-        ]
-        if pending:
-            value['model_substitutions'] = pending
+    substitutions = [notice for purpose in ('analysis', 'vision') if (notice := _substitution_notice(settings, purpose))]
+    if substitutions:
+        value['model_substitutions'] = substitutions
     for c in value['connections']:
+        c['has_http_headers'] = bool(c.pop('http_headers', None))
         key = c.pop('api_key') or ''
-        c['has_key'] = bool(key)
-        c['api_key_masked'] = (key[:3] + '…' + key[-3:]) if len(key) > 8 else ('••••' if key else '')
+        if c.get('provider') == 'chatgpt_subscription':
+            from backend.services import chatgpt_siwc
+            status = chatgpt_siwc.get_status(c['id'])
+            c['oauth_status'] = status
+            c['has_key'] = bool(status.get('connected'))
+            c['api_key_masked'] = str(status.get('account_label') or '')
+        else:
+            c['has_key'] = bool(key)
+            c['api_key_masked'] = (key[:3] + '…' + key[-3:]) if len(key) > 8 else ('••••' if key else '')
     return value
 
 
 def resolve_secret(connection: Connection, previous: ModelSettings | None = None) -> Connection:
     previous = previous if previous is not None else load()
     old = next((c for c in previous.connections if c.id == connection.id), None) if previous else None
-    if connection.api_key is not None:
-        return connection
-    if old and old.api_key and (old.provider, old.base_url, old.image_base_url) != (connection.provider, connection.base_url, connection.image_base_url):
+    changed = old and (old.provider, old.base_url, old.image_base_url) != (connection.provider, connection.base_url, connection.image_base_url)
+    if connection.api_key is None and old and old.api_key and changed:
         raise ValueError('服务地址已改变，请重新填写 API Key')
-    return connection.model_copy(update={'api_key': old.api_key if old else ''})
+    if connection.http_headers is None and old and old.http_headers and changed:
+        raise ValueError('服务地址已改变，请重新填写 HTTP Headers')
+    return connection.model_copy(update={
+        'api_key': connection.api_key if connection.api_key is not None else old.api_key if old else '',
+        'http_headers': connection.http_headers if connection.http_headers is not None else old.http_headers if old else {},
+    })
 
 
-def save(settings: ModelSettings) -> dict:
+class SettingsConflict(ValueError):
+    pass
+
+
+_EDITABLE_FIELDS = set(ModelSettings.model_fields) - {
+    'revision', 'version', 'field_revisions', 'cover_choice_version', 'acked_catalog_version',
+}
+
+
+def save(settings: ModelSettings, *, edited_fields: set[str] | None = None) -> dict:
     with _lock:
-        settings = ModelSettings.model_validate(settings.model_dump())
         previous = for_editing()
+        incoming = settings.model_dump()
+        if edited_fields is not None and not edited_fields <= _EDITABLE_FIELDS:
+            raise ValueError('设置字段无效')
+        if 'revision' in settings.model_fields_set and settings.revision != previous.revision:
+            if (settings.revision > previous.revision or edited_fields is None
+                    or any(previous.field_revisions.get(field, 0) > settings.revision for field in edited_fields)):
+                raise SettingsConflict('设置已在另一处修改，请重新载入后再保存。')
+            incoming = {**previous.model_dump(), **{field: incoming[field] for field in edited_fields}}
+        settings = ModelSettings.model_validate(incoming)
         resolved = settings.model_copy(update={
             'connections': prepare_connections_for_save(
                 [resolve_secret(c, previous) for c in settings.connections]
@@ -574,8 +670,27 @@ def save(settings: ModelSettings) -> dict:
             'seen_notices': known_notices([*previous._migration_warnings, *settings.seen_notices, *previous.seen_notices]),
             'acked_catalog_version': max(settings.acked_catalog_version, previous.acked_catalog_version, current_catalog_version()),
         })
-        if not resolved.analysis:
+        conn_by_id = {c.id: c for c in resolved.connections}
+        if resolved.transcription and resolved.transcription.provider == 'cloud' and resolved.transcription.connection_id:
+            asr_conn = conn_by_id.get(resolved.transcription.connection_id)
+            if asr_conn and asr_conn.provider == 'chatgpt_subscription':
+                raise ValueError('ChatGPT 订阅不支持云端语音转写，请使用本地 Whisper / SenseVoice 或选择其他服务商')
+        if transcription_needs_repair(resolved) and (resolved.transcription != previous.transcription or not transcription_needs_repair(previous)):
+            raise ValueError('该 ASR 模型的字幕时间戳接口尚未适配，请选择其他转写模型')
+        if not resolved.analysis and not resolved.connections and not previous.connections:
             raise ValueError('请选择高光分析模型')
+        from backend.core.model_catalog import is_image_model
+        from backend.services.provider_validation import IMAGE_MODEL_IN_ANALYSIS_HINT
+        for binding in (resolved.analysis, resolved.vision):
+            if binding and binding.model and is_image_model(binding.model):
+                raise ValueError(IMAGE_MODEL_IN_ANALYSIS_HINT)
+        if resolved.cover and resolved.cover_enabled:
+            cover_conn = conn_by_id.get(resolved.cover.connection_id)
+            if cover_conn and cover_conn.provider == 'chatgpt_subscription':
+                raise ValueError('ChatGPT 订阅不支持 AI 生图封面，请使用默认本地封面或选择其他支持生图的服务商')
+        for c in resolved.connections:
+            if c.provider == 'chatgpt_subscription':
+                c.api_key = ''
         # Visual-follow without vision: persist (marked red) and block at generation.
         target = path()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -585,6 +700,11 @@ def save(settings: ModelSettings) -> dict:
             backup = target.with_name('ai-model-settings.invalid.' + uuid.uuid4().hex + '.json')
             with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
                 stream.write(target.read_bytes())
+        resolved.revision = previous.revision + 1
+        resolved.field_revisions = dict(previous.field_revisions)
+        for field in _EDITABLE_FIELDS:
+            if getattr(previous, field) != getattr(resolved, field):
+                resolved.field_revisions[field] = resolved.revision
         _atomic_write_json(target, resolved.model_dump())
         return public(resolved)
 
@@ -709,6 +829,19 @@ def migrate_legacy() -> ModelSettings:
             # Keep the old file untouched and never send its values in the warning.
             cover_assignment = None
             migration_warnings.append('cover_configuration_invalid')
+    # Legacy clients saved a key per provider even when only one was selected.
+    # The shared OpenAI URL may belong to the active gateway or local runtime.
+    for other in getattr(manager, 'stored_legacy_providers', ()):
+        if other == provider or (other == 'openai' and s.get('openai_base_url')):
+            continue
+        url = (s.get('dashscope_base_url') or '') if other == 'dashscope' else ''
+        try:
+            account = Connection(id=f'legacy-provider-{other}', name=other, provider=other,
+                                 api_key=s[f'{other}_api_key'], base_url=url)
+        except ValidationError:
+            continue
+        if not any(c.provider == other and c.api_key == account.api_key and c.base_url == url for c in connections):
+            connections.append(account)
     prefs = analysis_preferences.load()
     settings = ModelSettings(connections=connections, analysis=analysis, vision=vision,
                          cover=cover_assignment, cover_enabled=cfg.enabled and cover_assignment is not None,

@@ -127,6 +127,26 @@ def test_changelog_notes_uses_only_that_version(tmp_path: Path):
     assert _mod.changelog_notes("9.9.9", log) == ""
 
 
+def test_changelog_notes_supports_bilingual_user_highlights_section(tmp_path: Path):
+    log = tmp_path / "CHANGELOG.md"
+    log.write_text(
+        "## [1.6.2] - 2026-11-26\n\n"
+        "### 用户更新要点\n\n"
+        "#### 中文\n"
+        "- 修复模型连接稳定性\n\n"
+        "#### English\n"
+        "- Improved model connection stability\n\n"
+        "### 详细改动\n\n"
+        "- 内部 SQLite NullPool 实现细节\n",
+        encoding="utf-8",
+    )
+    notes = _mod.changelog_notes("1.6.2", log)
+    assert "#### 中文" in notes
+    assert "#### English" in notes
+    assert "Improved model connection stability" in notes
+    assert "NullPool" not in notes
+
+
 def test_build_manifest_strips_v_prefix():
     payload = _mod.build_manifest(
         version="v1.2.2",
@@ -136,3 +156,25 @@ def test_build_manifest_strips_v_prefix():
     )
     assert payload["version"] == "1.2.2"
     assert json.loads(json.dumps(payload))["version"] == "1.2.2"
+
+
+def test_release_notes_renders_english_first_then_chinese():
+    import scripts.release_notes as release_notes
+
+    body = release_notes.build("v1.6.4")
+    en_idx = body.index("## English")
+    zh_idx = body.index("## 中文")
+    dl_en_idx = body.index("### Download & Install")
+    dl_zh_idx = body.index("### 下载与安装")
+    assert en_idx < dl_en_idx < zh_idx < dl_zh_idx
+    assert "### Highlights" in body[en_idx:zh_idx]
+    assert "### What's New" in body[en_idx:zh_idx]
+    assert "### Fixes & Improvements" in body[en_idx:zh_idx]
+    assert "### 更新要点" in body[zh_idx:]
+    assert "### 新增" in body[zh_idx:]
+    assert "### 修复与改进" in body[zh_idx:]
+    # Legacy Chinese-detailed changelog entry still splits highlights cleanly
+    legacy = release_notes.build("v1.6.3")
+    assert legacy.index("## English") < legacy.index("## 中文")
+    assert "### Highlights" in legacy[: legacy.index("## 中文")]
+    assert "### 新增" in legacy[legacy.index("## 中文") :]

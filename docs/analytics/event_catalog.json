@@ -68,6 +68,7 @@
     "studio_error_code": [
       "network",
       "timeout",
+      "job_budget",
       "unknown",
       "validation",
       "missing_resource",
@@ -106,8 +107,12 @@
     ],
     "provider": [
       "apimart",
+      "chatgpt_subscription",
       "api88",
       "infistar",
+      "cometapi",
+      "novita",
+      "poyo",
       "deepseek",
       "dashscope",
       "siliconflow",
@@ -186,8 +191,15 @@
       "blocked",
       "unknown"
     ],
+    "subscription_auth_outcome": [
+      "success",
+      "cancelled",
+      "error"
+    ],
     "source_type": [
       "file",
+      "obs",
+      "twitch",
       "youtube",
       "bilibili",
       "other_url",
@@ -197,7 +209,16 @@
       "legacy",
       "upload"
     ],
+    "replay_source": [
+      "obs",
+      "twitch_file",
+      "youtube_file",
+      "kick_file",
+      "discord_file",
+      "other_file"
+    ],
     "material_origin": [
+      "obs",
       "sample",
       "user",
       "unknown"
@@ -237,6 +258,7 @@
       "cors",
       "network",
       "vision_unsupported",
+      "image_model_in_analysis",
       "output_truncated",
       "invalid_request",
       "unknown"
@@ -388,6 +410,29 @@
       "ok",
       "exhausted",
       "unavailable"
+    ],
+    "llm_request_stage": [
+      "screening",
+      "dispatch",
+      "production",
+      "ingest",
+      "subtitle",
+      "analyze",
+      "vision",
+      "render",
+      "outline",
+      "timeline",
+      "scoring",
+      "title",
+      "clustering",
+      "other",
+      "clip_finder",
+      "boundaries",
+      "packaging",
+      "post_copy",
+      "burned_captions",
+      "cover_frame",
+      "cover_check"
     ]
   },
   "attribution": {
@@ -818,7 +863,8 @@
         "kind": "request_kind",
         "outcome": "request_outcome",
         "failure_stage": "failure_stage",
-        "upstream_error_type": "upstream_error_type"
+        "upstream_error_type": "upstream_error_type",
+        "stage": "llm_request_stage"
       },
       "optional_properties": {
         "prompt_tokens": {
@@ -966,6 +1012,7 @@
         ]
       },
       "enums": {
+        "material_origin": "material_origin",
         "outcome": "studio_outcome",
         "trigger": "attempt_trigger",
         "config_source": "config_source",
@@ -1122,6 +1169,7 @@
         ]
       },
       "enums": {
+        "material_origin": "material_origin",
         "outcome": "studio_outcome",
         "config_source": "config_source",
         "attribution_source": "attribution_source",
@@ -1269,13 +1317,54 @@
       "status": "keep",
       "domain": "studio"
     },
+    "studio_template_clone_started": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_completed": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_refined": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_template_clone_saved": {
+      "status": "keep",
+      "domain": "studio"
+    },
     "studio_output_shared": {
+      "status": "keep",
+      "domain": "studio"
+    },
+    "studio_output_played": {
       "status": "keep",
       "domain": "studio"
     },
     "studio_output_rated": {
       "status": "keep",
-      "domain": "studio"
+      "domain": "studio",
+      "properties": {
+        "output_rating": {
+          "type": "string",
+          "values": [
+            "ready",
+            "needs_edit",
+            "unusable"
+          ]
+        },
+        "rating_trigger": {
+          "type": "string",
+          "values": [
+            "card_dislike",
+            "post_download"
+          ]
+        },
+        "issue_tags": {
+          "type": "string",
+          "description": "Comma-joined allowlisted bad-case tags: text_overlap, cover_text, bad_crop, bad_selection, audio_sync."
+        }
+      }
     },
     "studio_auto_frame_finished": {
       "status": "keep",
@@ -1446,6 +1535,23 @@
           "format": "integer",
           "minimum": 0
         }
+      }
+    },
+    "subscription_auth_finished": {
+      "status": "keep",
+      "domain": "provider",
+      "required": [
+        "provider",
+        "outcome"
+      ],
+      "required_when": {
+        "outcome=error": [
+          "error_code"
+        ]
+      },
+      "enums": {
+        "provider": "provider",
+        "outcome": "subscription_auth_outcome"
       }
     }
   }

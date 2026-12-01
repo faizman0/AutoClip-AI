@@ -33,6 +33,7 @@ function renderCloud(saveResult) {
     chunk_size: 5000, min_score_threshold: .7, max_clips_per_collection: 5,
   }
   const Page = loadTs('AIModelSettings.tsx', {
+    './ModelSettingsLeaveGuard': { default: () => null },
     __globals: {
       window: {
         setInterval() { return 1 },
@@ -60,6 +61,7 @@ function renderCloud(saveResult) {
     'react-i18next': { useTranslation: () => {} },
     antd: { Select: () => null, Switch: () => null, message: { success() {}, error() {} } },
     '../../i18n': { t: (key, values) => (values ? `${key}|${values.provider}|${values.model}` : key) },
+    '../../analytics/flags': { useFlag: () => true },
     '../../ui': {
       Btn: ({ children }) => React.createElement('button', null, children),
       StatusDot: ({ label }) => React.createElement('span', null, label),

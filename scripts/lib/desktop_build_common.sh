@@ -13,8 +13,6 @@
 
 set -e
 
-PBS_VERSION="${PBS_VERSION:-20260510}"
-PBS_PYTHON_VERSION="${PBS_PYTHON_VERSION:-3.13.13}"
 RESOURCES_DIR="src-tauri/resources"
 PYTHON_DIR="$RESOURCES_DIR/python"
 BACKEND_DEST="$RESOURCES_DIR/backend"
@@ -82,20 +80,35 @@ download_with_mirrors() {
 # ---------------------------------------------------------------------------
 # steps
 # ---------------------------------------------------------------------------
+clean_shipped_bundles() {
+    # Drop installer/DMG bytes restored by the Rust target cache. Cargo still
+    # reuses the compiled dependencies in target/; only the shipped bundle goes.
+    rm -rf src-tauri/target/release/bundle
+}
+
 check_build_tools() {
     echo "==> Checking build environment"
-    local cmd
+    # shellcheck source=desktop_pins.sh
+    source "$PROJECT_ROOT/scripts/lib/desktop_pins.sh"
+    load_desktop_pins "$PROJECT_ROOT"
+    local cmd output
     for cmd in node cargo curl tar; do
         if ! command -v "$cmd" &> /dev/null; then
             echo "ERROR: $cmd not installed"; exit 1
         fi
     done
-    if ! command -v tauri &> /dev/null && ! command -v cargo-tauri &> /dev/null; then
-        if ! cargo tauri --version &> /dev/null; then
-            echo "ERROR: tauri CLI not installed (run: cargo install tauri-cli)"; exit 1
-        fi
+    if command -v cargo-tauri >/dev/null 2>&1; then
+        output="$(cargo-tauri --version 2>&1)"
+    elif command -v tauri >/dev/null 2>&1; then
+        output="$(tauri --version 2>&1)"
+    elif output="$(cargo tauri --version 2>&1)"; then
+        :
+    else
+        echo "ERROR: tauri-cli ${TAURI_CLI_VERSION} is not installed (CI uses scripts/install_tauri_cli.sh)" >&2
+        exit 1
     fi
-    echo "OK"
+    assert_tauri_cli_output "$TAURI_CLI_VERSION" "$output"
+    echo "OK (tauri-cli ${TAURI_CLI_VERSION})"
 }
 
 # Downloads the PBS "install_only" tarball for $PBS_TRIPLE (with CN-friendly
@@ -103,16 +116,40 @@ check_build_tools() {
 prepare_portable_python() {
     : "${PBS_TRIPLE:?PBS_TRIPLE must be set}"
     : "${PORTABLE_PY_REL:?PORTABLE_PY_REL must be set}"
+    local requested_version="${PBS_VERSION-}"
+    local requested_python="${PBS_PYTHON_VERSION-}"
+    # shellcheck source=desktop_pins.sh
+    source "$PROJECT_ROOT/scripts/lib/desktop_pins.sh"
+    load_desktop_pins "$PROJECT_ROOT"
+    if [ -n "$requested_version" ] && [ "$requested_version" != "$PBS_VERSION" ]; then
+        echo "ERROR: PBS_VERSION=$requested_version does not match pinned $PBS_VERSION" >&2
+        exit 1
+    fi
+    if [ -n "$requested_python" ] && [ "$requested_python" != "$PBS_PYTHON_VERSION" ]; then
+        echo "ERROR: PBS_PYTHON_VERSION=$requested_python does not match pinned $PBS_PYTHON_VERSION" >&2
+        exit 1
+    fi
     local tarball="cpython-${PBS_PYTHON_VERSION}+${PBS_VERSION}-${PBS_TRIPLE}-install_only.tar.gz"
     local cache="build/pbs-cache/${tarball}"
     local release="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_VERSION}/${tarball}"
+    local expected
+    expected="$(pbs_sha256_for_triple "$PBS_TRIPLE")"
 
     echo "==> Preparing portable Python runtime (${PBS_TRIPLE})"
-    # install_only tarballs are 25-50MB; anything smaller is a partial download.
-    download_with_mirrors "$cache" 20000000 \
-        "https://ghproxy.com/${release}" \
-        "https://mirror.ghproxy.com/${release}" \
-        "${release}"
+    if [ -f "$cache" ] && ! verify_sha256_file "$cache" "$expected"; then
+        echo "  Cached portable Python failed sha256, redownloading"
+    fi
+    if [ ! -f "$cache" ]; then
+        # install_only tarballs are 25-50MB; anything smaller is a partial download.
+        download_with_mirrors "$cache" 20000000 \
+            "https://ghproxy.com/${release}" \
+            "https://mirror.ghproxy.com/${release}" \
+            "${release}"
+    fi
+    if ! verify_sha256_file "$cache" "$expected"; then
+        echo "ERROR: portable Python tarball failed sha256 for ${PBS_TRIPLE}" >&2
+        exit 1
+    fi
 
     rm -rf "$PYTHON_DIR"
     mkdir -p "$RESOURCES_DIR"
@@ -134,7 +171,7 @@ install_backend_deps() {
     # W157-F7: playwright Python package ships in the desktop bundle (no browsers;
     # rendering uses the system Chrome / Edge). Kept out of requirements.txt so
     # Docker/server installs stay lean. Must match packaging_runtime.PACKAGES.
-    "$PORTABLE_PY" -m pip install -r requirements-desktop.txt --quiet --index-url "$pip_index"
+    "$PORTABLE_PY" -m pip install -r requirements/requirements-desktop.txt --quiet --index-url "$pip_index"
     echo "OK"
 }
 
@@ -151,18 +188,27 @@ copy_backend_source() {
     echo "==> Copying backend source"
     rm -rf "$BACKEND_DEST"
     "$PORTABLE_PY" - backend "$BACKEND_DEST" <<'PY'
-import shutil, sys
+import json, os, shutil, sys
 src, dest = sys.argv[1], sys.argv[2]
 IGNORED_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "tests", "data", "logs", "temp"}
 IGNORED_SUFFIXES = (".pyc", ".log", ".pid", ".rdb")
 
 def ignore(_dir, names):
-    return {n for n in names if n in IGNORED_DIRS or n.endswith(IGNORED_SUFFIXES)}
+    return {n for n in names if n in IGNORED_DIRS or n.endswith(IGNORED_SUFFIXES) or n == "replay-oauth.json"}
 
 shutil.copytree(src, dest, ignore=ignore)
 # The docs registry is the source of truth; both desktop platforms ship the
 # generated copy inside backend, without relying on a repository docs folder.
 shutil.copyfile('docs/analytics/event_catalog.json', dest + '/core/event_catalog.json')
+# Bundle only public/native application registration fields, never a user's grant.
+apps = {}
+if client := os.environ.get('AUTOCLIP_TWITCH_CLIENT_ID'):
+    apps['twitch'] = {'client_id': client}
+if client := os.environ.get('AUTOCLIP_YOUTUBE_CLIENT_ID'):
+    apps['youtube'] = {'client_id': client, 'client_secret': os.environ.get('AUTOCLIP_YOUTUBE_CLIENT_SECRET', '')}
+if apps:
+    with open(dest + '/presets/replay-oauth.json', 'w', encoding='utf-8') as output:
+        json.dump(apps, output)
 PY
     echo "OK"
 }
@@ -243,7 +289,7 @@ stdlib = set(sys.stdlib_module_names)
 # cv2: speaker framing (backend/services/studio/framing.py), installed on demand like Whisper.
 # numpy: imported only after loading Whisper, for the PyAV decoding fallback;
 # faster-whisper's runtime installation provides it through its dependencies.
-# playwright is bundled since 1.5.7 (requirements-desktop.txt) and checked by verify_playwright_bundled.
+# playwright is bundled since 1.5.7 (requirements/requirements-desktop.txt) and checked by verify_playwright_bundled.
 runtime_optional = {"faster_whisper", "ctranslate2", "huggingface_hub", "cv2", "numpy", "funasr", "torch"}
 mods = set()
 for root, _, files in os.walk(backend_dir):
@@ -303,7 +349,7 @@ build_frontend() {
     echo "==> Building frontend"
     local ver
     ver=$(app_version)
-    (cd frontend && VITE_APP_VERSION="$ver" npm ci --silent && VITE_APP_VERSION="$ver" npm run build)
+    (cd frontend && VITE_APP_VERSION="$ver" npm ci --silent && NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096" VITE_APP_VERSION="$ver" npm run build)
     echo "OK"
 }
 

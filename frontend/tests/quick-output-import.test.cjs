@@ -21,26 +21,25 @@ function nodes(value){return !value||typeof value!=='object'?[]:Array.isArray(va
 test('quick import submits platform targets, branding and auto-starts to results',async()=>{
  const calls=[],navigations=[];let index=0
  const ready={analysis_mode:'auto',ready:true,checks:{analysis:{ok:true,code:'configured',repair:'none'},transcription:{ok:true,code:'whisper_installed',repair:'none'},visual:{ok:true,code:'optional',repair:'none'},ffmpeg:{ok:true,code:'available',repair:'none'}}}
- const states=[['link',()=>{}],['https://youtube.com/watch?v=video',()=>{}],[null,()=>{}],[null,()=>{}],[{goal:'auto',language:'source',aspect:null,duration:null,instruction:''},()=>{}],['',()=>{}],[false,()=>{}],[['douyin'],()=>{}],[false,()=>{}],[false,()=>{}],['',()=>{}],[ready,()=>{}],[true,()=>{}],[false,()=>{}],[null,()=>{}],[null,()=>{}],[false,()=>{}],[false,()=>{}],[{open:false,durationSec:null,trigger:'button'},()=>{}],[{open:false,trigger:'button'},()=>{}]]
+ const states=[['link',()=>{}],['https://youtube.com/watch?v=video',()=>{}],[null,()=>{}],[undefined,()=>{}],[null,()=>{}],[{goal:'auto',language:'source',aspect:null,duration:null,instruction:''},()=>{}],['',()=>{}],[false,()=>{}],[['douyin'],()=>{}],[false,()=>{}],[false,()=>{}],['',()=>{}],[ready,()=>{}],[true,()=>{}],[false,()=>{}],[null,()=>{}],[null,()=>{}],[false,()=>{}],[false,()=>{}],[{open:false,durationSec:null,trigger:'button'},()=>{}],[{open:false,trigger:'button'},()=>{}]]
  const component=load({
   'react-i18next':{useTranslation:()=>{}},'../../i18n':{t:x=>x},
-  react:{useState:()=>states[index++],useEffect:()=>{},useRef:current=>({current})},antd:{Select:'select'},'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},
+  react:{useState:()=>states[index++] || [false,()=>{}],useEffect:()=>{},useRef:current=>({current})},antd:{Select:'select'},'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},
   'react/jsx-runtime':{jsx:(type,props)=>({type,props}),jsxs:(type,props)=>({type,props}),Fragment:'fragment'},
-  '../../ui':{Btn:'button',Segmented:'segmented',Dialog:'dialog',StatusDot:'status'},'./PlatformPicker':{default:'platform-picker'},
+  '../../ui':{Btn:'button',Segmented:'segmented',Dialog:'dialog',StatusDot:'status'},'./LiveReplayPicker': { default: () => null }, './PlatformPicker':{default:'platform-picker'},
     './UrlPreview': { default: 'url-preview', shouldSuggestFirstWindow: () => false },
   './api':{studioApi:{import:async body=>{calls.push(body);return {project_id:'project-1'}},inspectUrl:async()=>({title:'t',duration:60,preview_route:'platform_subtitle',has_manual_subtitle:true}),readiness:async()=>ready},errorText:String},'../../analytics/studio':{trackQuickOutputPlatforms(){},trackAsrReadiness(){},trackOneClickStarted(){}, trackImportPreviewShown(){},trackOneClickUndone(){},trackAutoChoiceOverridden(){}},'../../analytics/workflow':{telemetryId:()=>'t-importflow-aaaaaaaa'},'../../analytics/experience':{trackExperience(){}},
   '../../analytics/flags':{useFlag:()=>false,flagEnabled:()=>false,flagValue:()=>'button',flagAssigned:()=>false,featureSnapshot:()=>({pkg_templates_v1:false})},
   './TemplatePicker':{default:'template-picker',templateImportFields:()=>({})},
   './StyleProbeLine':{default:'style-probe'},
-  './ReadinessLine':{default:'readiness-line'},
   './editingStyleSession':{readStyle:()=>({key:'',status:'idle',result:null,latencyMs:0})},
   './platformLabel':{platformLabel:id=>id},'./platformMemory':{hasSuccessHistory:()=>false,readRememberedPlatforms:()=>null,resolvePlatforms:()=>({platforms:['douyin'],source:'user'}),samePlatforms:()=>true,takeReuseImport:()=>null,writeRememberedPlatforms(){}},
   './pasteStart':{claimBackgroundWhisperInstall:()=>false,importUrlKind: text => { try { const u = new URL(String(text||'').trim()); if (u.protocol!=='https:') return null; const h=u.hostname.toLowerCase(); if (h==='youtu.be'||h==='youtube.com'||h.endsWith('.youtube.com')) return 'youtube'; if (h==='b23.tv'||h==='bilibili.com'||h.endsWith('.bilibili.com')) return 'bilibili'; return null } catch { return null } },isVideoFile:()=>false,shouldArmAutostart: () => false, shouldAutoStart:()=>false,shouldBackgroundInstallWhisper:()=>false,UNDO_MS:3000},
   './importPreferencesStore':{readImportPreferences:()=>null},
   './types':{defaultImportOptions:{goal:'auto',language:'source',aspect:null,duration:null,instruction:''}},
   './ImportPreferences':{default:'preferences'},'../../services/api':{speechApi:{installRuntime:async()=>({started:true,message:''})}},
-  './importReadiness':loadReadiness(),'./browserCookieRecovery':require('./load-ts.cjs').loadTs(path.join(__dirname,'../src/features/studio/browserCookieRecovery.ts')),'./settingsReturn':{SETTINGS_SAVED_EVENT:'autoclip:model-settings-saved'},'./TranscriptionGatePrompt':{default:'transcription-gate'},'./transcriptionRecovery':{isRecoveryCode:c=>['whisper_not_installed','whisper_install_failed','whisper_model_missing','whisper_model_failed','whisper_installing','whisper_model_downloading'].includes(c)},'./useTranscriptionRecovery':{useTranscriptionRecovery:()=>[{phase:'idle',percent:null},{open:(c)=>{(globalThis.__recoveryOpened||(globalThis.__recoveryOpened=[])).push(c)},close(){},install:async()=>{},retry:async()=>{}}]},'./studio.css':{},'./quick-output.css':{},
-  '../settings/OutputCaptionsSetting':{OutputCaptionsSwitch:()=>null},
+  './importReadiness':loadReadiness(),'./browserCookieRecovery':require('./load-ts.cjs').loadTs(path.join(__dirname,'../src/features/studio/browserCookieRecovery.ts')),'./settingsReturn':{SETTINGS_SAVED_EVENT:'autoclip:model-settings-saved'},'./TranscriptionGatePrompt':{default:'transcription-gate'},'./transcriptionRecovery':{isRecoveryCode:c=>['whisper_not_installed','whisper_install_failed','whisper_model_missing','whisper_model_failed','whisper_installing','whisper_model_downloading'].includes(c)},'./useTranscriptionRecovery':{useTranscriptionRecovery:()=>[{phase:'idle',percent:null},{open:(c)=>{(globalThis.__recoveryOpened||(globalThis.__recoveryOpened=[])).push(c)},close(){},install:async()=>{},retry:async()=>{}}]},'./BatchVideoImport': { default: () => null, batchSession: { items: [] } }, './studio.css':{},'./quick-output.css':{},
+  '../settings/OutputCaptionsSetting':{OutputCaptionsSwitch:()=>null},'../settings/OutputBrandingSetting':{OutputBrandingSwitch:()=>null},
   './ImportSetupCard':{default:()=>null},
  })
  const tree=nodes(component({onImported:async()=>{}}))
@@ -335,17 +334,61 @@ async function flush(act) {
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 
+test('leaving for cloud transcription preserves the original video and an attached SRT can finish the import', async () => {
+  const React = require('react')
+  const { Window } = await import('happy-dom')
+  const window = new Window({ url: 'http://localhost/' })
+  const restore = installDom(window)
+  const calls = []
+  const routes = []
+  try {
+    const view = await mountImport(window, React, React.createElement, calls, {
+      transcriberMissing: true, navigate: route => routes.push(route),
+    })
+    await React.act(async () => { buttonText(view.host, '文件导入').click() })
+    const picker = view.host.querySelector('input[aria-label="视频文件"]')
+    assert.equal(picker.hidden, true, 'the OS file input must not add an untranslated row')
+    let pickerClicks = 0
+    picker.addEventListener('click', () => { pickerClicks++ })
+    await React.act(async () => { buttonText(view.host, '选择一段视频').click() })
+    assert.equal(pickerClicks, 1)
+    await chooseFile(window, React.act, view)
+    await React.act(async () => { buttonText(view.host, '换一个视频').click() })
+    assert.equal(pickerClicks, 2)
+    Object.defineProperty(picker, 'files', { configurable: true, value: [] })
+    await React.act(async () => { picker.dispatchEvent(new window.Event('change', { bubbles: true })) })
+    assert.match(view.host.textContent, /short\.mp4/)
+    await React.act(async () => { buttonText(view.host, '改用云端转写').click() })
+    assert.equal(routes[0], '/settings?section=speech&provider=cloud&return_import=1')
+    await view.remount()
+    assert.match(view.host.textContent, /short\.mp4/)
+    const input = view.host.querySelector('input[aria-label="已有字幕"]')
+    const srt = new window.File(['first subtitle'], 'clip.srt')
+    Object.defineProperty(input, 'files', { configurable: true, value: [srt] })
+    await React.act(async () => { input.dispatchEvent(new window.Event('change', { bubbles: true })) })
+    await React.act(async () => { buttonText(view.host, '生成成片').click() })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].get('video').name, 'short.mp4')
+    assert.equal(await calls[0].get('video').text(), 'x')
+    assert.equal(calls[0].get('subtitle').name, 'clip.srt')
+    await view.unmount()
+  } finally {
+    try { window.happyDOM.abort?.(); window.close() } finally { restore() }
+  }
+})
+
 async function mountImport(window, React, h, calls, options = {}) {
   const { createRoot } = require('react-dom/client')
   const ts = require('typescript')
   const studioDir = path.resolve(__dirname, '../src/features/studio')
   const ready = { analysis_mode: 'auto', ready: true, checks: { analysis: { ok: true, code: 'ok', repair: 'none' }, transcription: { ok: true, code: 'ok', repair: 'none' }, visual: { ok: true, code: 'ok', repair: 'none' }, ffmpeg: { ok: true, code: 'ok', repair: 'none' } } }
+  if (options.transcriberMissing) ready.checks.transcription = { ok: false, code: 'whisper_not_installed', repair: 'install_whisper' }
   const started = []
   const mocks = {
     'react-i18next': { useTranslation() {} },
     '../../i18n': { t: value => value, getLocale: () => 'zh-CN' },
     antd: { Select: () => null },
-    'react-router-dom': { useNavigate: () => () => {} },
+    'react-router-dom': { useNavigate: () => options.navigate || (() => {}) },
     '../../ui': {
       Btn: ({ children, onClick, variant }) => h('button', { type: 'button', onClick, 'data-variant': variant || '' }, children),
       Segmented: ({ onChange, options }) => h('div', null, (options || []).map(option => h('button', { type: 'button', key: option.value, onClick: () => onChange(option.value) }, option.label))),
@@ -368,10 +411,10 @@ async function mountImport(window, React, h, calls, options = {}) {
     '../../analytics/flags': { useFlag: () => false, flagEnabled: () => false, flagValue: key => options.flagValue?.(key) ?? 'button', flagAssigned: () => false, featureSnapshot: () => ({}) },
     '../../analytics/experience': { trackExperience() {} },
     './UrlPreview': { default: () => null, shouldSuggestFirstWindow: () => false },
+    './LiveReplayPicker': { default: () => null },
     './ImportSetupCard': { default: () => null },
     './TemplatePicker': { default: () => null, templateImportFields: () => ({}) },
     './StyleProbeLine': { default: () => null },
-    './ReadinessLine': { default: 'readiness-line' },
     './editingStyleSession': { readStyle: () => ({ key: '', result: null }) },
     './types': { defaultImportOptions: { goal: 'auto', language: 'source', aspect: null, duration: null, instruction: '' } },
     './ImportPreferences': { default: () => null },
@@ -379,8 +422,8 @@ async function mountImport(window, React, h, calls, options = {}) {
     './TranscriptionGatePrompt': { default: () => null },
     './transcriptionRecovery': { isRecoveryCode: () => false, probeConfig: () => ({}) },
     './useTranscriptionRecovery': { useTranscriptionRecovery: () => [{ phase: 'idle', percent: null }, { open() {}, close() {}, install: async () => {}, retry: async () => {} }] },
-    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null },
-    './studio.css': {}, './quick-output.css': {},
+    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null }, '../settings/OutputBrandingSetting': { OutputBrandingSwitch: () => null },
+    './BatchVideoImport': { default: () => null, batchSession: { items: [] } }, './studio.css': {}, './quick-output.css': {},
   }
   function load(file) {
     const abs = path.join(studioDir, file)
@@ -412,5 +455,9 @@ async function mountImport(window, React, h, calls, options = {}) {
   document.body.appendChild(host)
   const root = createRoot(host)
   await React.act(async () => { root.render(h(CreativeImport, { onImported: async () => {} })) })
-  return { host, started, unmount: async () => { await React.act(async () => { root.unmount() }); host.remove() } }
+  const remount = async () => {
+    await React.act(async () => { root.render(null) })
+    await React.act(async () => { root.render(h(CreativeImport, { onImported: async () => {} })) })
+  }
+  return { host, started, remount, unmount: async () => { await React.act(async () => { root.unmount() }); host.remove() } }
 }

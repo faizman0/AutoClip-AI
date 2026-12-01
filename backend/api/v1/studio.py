@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Optional, Literal
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Query, Request
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,13 +14,16 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from backend.api.v1.gate_errors import gate_refusal
 from backend.core.database import get_db
+from backend.core.failure_codes import UserFacingError, sentence
+from backend.core.quota_precheck import QuotaExhausted
 from backend.core.sentry_setup import capture_studio_exception
 from backend.models.project import Project
 from backend.models.clip import Clip
-from backend.schemas.project import ProjectCreate, ProjectType
 from backend.services.project_service import ProjectService
+from backend.services.cover_brief import Options as CoverOptions
 from backend.services.platform_strategy import list_platform_strategies
 from backend.services.studio import store, jobs, intelligence
+from backend.services.studio.import_receipts import idempotent_import
 from backend.services.studio.models import Draft, CreateDraft, DuplicateDraft, ExportDraftRequest, RewriteRequest, Preferences, Language, Scene, ImportOptions, ConfirmPlan, AppendPlatformsRequest, PostCopy
 
 router = APIRouter()
@@ -38,6 +41,8 @@ from backend.core.failure_attribution import ModelResponseInvalid
 def call(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
+    except QuotaExhausted:
+        raise HTTPException(422, {'code': 'insufficient_quota', 'message': sentence('insufficient_quota')}) from None
     except store.ConflictError as error:
         if getattr(error, 'error_code', None):  # a coded refusal (frontend errorText maps the code)
             raise HTTPException(error.status, {'error_code': error.error_code, 'message': str(error)}) from None
@@ -55,16 +60,20 @@ def validate_draft(project_id, draft):
     duration = intelligence._probe(jobs.source(project_id)).get('duration', 0)
     intelligence.validate_scenes(draft.scenes, duration)
 
-async def _stage_for_gate(video, first_chunk, ext, *, srt_available: bool, route: str = 'studio', goal: str | None = 'auto'):
+async def _stage_for_gate(video, first_chunk, ext, *, subtitle_bytes: bytes | None, route: str = 'studio', goal: str | None = 'auto'):
     """Stage the upload outside any project and run the one preflight on it, in the threadpool.
     Any refusal or failure removes the staged file, so a refused import leaves no project, state or file."""
+    staged = await stage_upload(video, first_chunk, ext)
+    return await _gate_staged(staged, subtitle_bytes, route, goal)
+
+
+async def _gate_staged(staged, subtitle_bytes: bytes | None, route, goal):
     from backend.services.studio import preflight
     from backend.api.v1 import transcription_gate
-    staged = await stage_upload(video, first_chunk, ext)
     try:
-        subtitle = staged.with_suffix('.srt') if srt_available else None
+        subtitle = staged.with_suffix('.srt') if subtitle_bytes is not None else None
         if subtitle is not None:
-            subtitle.write_bytes(b'')  # the SRT is written into the project later; only its presence counts here
+            subtitle.write_bytes(subtitle_bytes)  # Preflight validates the same bytes later persisted in the project.
         try:
             await transcription_gate.run(preflight.ResolvedInputs(staged, subtitle, entry=route, goal=goal))
         finally:
@@ -82,8 +91,13 @@ def title_preset_thumbnail(style: Literal['comic', 'neon', 'arena', 'editorial',
 
 @router.get('/readiness')
 def import_readiness():
+    from backend.core import hardware_profile
     from backend.services.studio import readiness
-    return readiness.report()
+    return {
+        **readiness.report(),
+        'batch_import_receipts': True,
+        'hardware': hardware_profile.detect(),
+    }
 
 
 class InspectUrlBody(BaseModel):
@@ -227,7 +241,9 @@ def test_vision_settings(body: vision_settings.VisionSettingsInput):
         raise HTTPException(502, '视觉连接测试失败，请检查接口地址、密钥和模型是否支持图片输入') from None
 
 @router.post('/import')
+@idempotent_import
 async def import_visual(
+    request: Request,
     goal: Literal['auto', 'content', 'highlight', 'promo'] = Form('auto'),
     language: Language = Form('source'),
     aspect: Optional[Literal['original', 'portrait', 'landscape']] = Form(None),
@@ -236,30 +252,92 @@ async def import_visual(
     platforms: list[str] = Form(['douyin']),
     auto_start: bool = Form(False),
     portrait_style: Literal['auto', 'interview', 'podcast'] = Form('auto'),
-    html_template: Optional[Literal['editorial', 'street', 'news', 'cinema', 'classic']] = Form(None),
-    recommended_template: Optional[Literal['editorial', 'street', 'classic']] = Form(None),
+    html_template: Optional[str] = Form(None),
+    recommended_template: Optional[str] = Form(None),
     brand_outro_enabled: bool = Form(True),
     subtitle: Optional[UploadFile] = File(None),
     name: str = Form('智能剪辑', max_length=200),
     url: Optional[str] = Form(None),
     browser: Optional[Literal['chrome', 'edge', 'firefox', 'safari']] = Form(None),
     video: Optional[UploadFile] = File(None),
+    replay_source: Optional[Literal['obs', 'youtube_file', 'twitch_file', 'kick_file', 'discord_file', 'other_file']] = Form(None),
+    channel_replay_id: Optional[uuid.UUID] = Form(None),
+    twitch_video_id: Optional[str] = Form(None, pattern=r'^[0-9]{1,20}$'),
+    obs_capture_id: Optional[str] = Form(None, max_length=64),
     source_window_start: Optional[float] = Form(None, ge=0),
     source_window_end: Optional[float] = Form(None, gt=0),
     features: str = Form(''),
+    import_operation_id: Optional[str] = Form(None, max_length=128, pattern=r'^[A-Za-z0-9_-]+$'),
     db: Session = Depends(get_db),
 ):
-    if bool(url) == bool(video):
+    if obs_capture_id:
+        if (
+            getattr(request.app.state, 'mode', None) != 'desktop'
+            or replay_source != 'obs'
+            or goal != 'auto'
+            or video is not None
+            or url is not None
+            or channel_replay_id is not None
+            or twitch_video_id is not None
+        ):
+            raise HTTPException(422, 'invalid_replay_source')
+    if channel_replay_id and (getattr(request.app.state, 'mode', None) != 'desktop' or replay_source not in ('youtube_file', 'twitch_file')):
+        raise HTTPException(422, 'invalid_replay_source')
+    if twitch_video_id:
+        from backend.services import replay_channels as channels, twitch_replay_media
+        if not (twitch_replay_media.enabled() and channel_replay_id and replay_source == 'twitch_file'
+                and video is None and url is None):
+            raise HTTPException(422, 'invalid_replay_source')
+    if replay_source and (not (video or twitch_video_id or obs_capture_id) or goal != 'auto'):
+        raise HTTPException(422, 'invalid_replay_source')
+    if replay_source == 'obs' and not obs_capture_id:
+        raise HTTPException(422, 'invalid_replay_source')
+    if not twitch_video_id and not obs_capture_id and bool(url) == bool(video):
         raise HTTPException(422, '请提供一个视频链接或文件')
+    from backend.services.studio.templates import registry as template_registry
+    if html_template is not None and not template_registry.is_valid_style(html_template):
+        raise HTTPException(422, f'不支持的剪辑风格: {html_template}')
+    if recommended_template is not None and not template_registry.is_valid_style(recommended_template):
+        raise HTTPException(422, f'不支持的推荐风格: {recommended_template}')
     from backend.services.studio import readiness
     call(readiness.ensure_analysis_usable)
+    if obs_capture_id:
+        source_window = None
+        if source_window_end is not None:
+            source_window = {'start': float(source_window_start or 0), 'end': float(source_window_end)}
+        prefs = ImportOptions(
+            goal=goal, replay_source='obs', language=language, aspect=aspect, duration=duration, instruction=instruction,
+            platforms=platforms, auto_start=auto_start, portrait_style=portrait_style, html_template=html_template,
+            recommended_template=recommended_template,
+            branding={'outro_enabled': brand_outro_enabled},
+            source_window=source_window,
+        )
+        snapshot = None
+        if features and len(features) <= 4000:
+            try:
+                parsed = json.loads(features)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                snapshot = parsed
+        from backend.services.obs import worker as obs_worker
+        pid, created = await run_in_threadpool(obs_worker.claim_manual_for_home, obs_capture_id, prefs, name.strip())
+        if not created:
+            return {'project_id': pid, 'analysis_run_id': None}
+        try:
+            run_id = call(jobs.inspect_project, pid, prefs, None, None, features=snapshot)
+        except Exception:
+            obs_worker.mark(obs_capture_id, 'dispatching', 'uncertain')
+            raise
+        return {'project_id': pid, 'analysis_run_id': run_id}
     if url:
+        url = url.strip()
         parsed = urlparse(url)
         host = (parsed.hostname or '').lower()
         if parsed.scheme != 'https' or parsed.username or parsed.password or not any(host == d or host.endswith('.' + d) for d in ('youtube.com', 'youtu.be', 'bilibili.com', 'b23.tv')):
             raise HTTPException(422, '仅支持 HTTPS 的 B 站或 YouTube 视频链接')
     ext = Path(video.filename or '').suffix.lower() if video else '.mp4'
-    if ext not in ('.mp4', '.mov', '.mkv', '.webm', '.avi'):
+    if ext not in ('.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.flv', '.ts', '.mts', '.m2ts', '.mpg', '.mpeg', '.wmv'):
         raise HTTPException(422, '不支持的视频格式')
     first_chunk = await video.read(1024 * 1024) if video else None
     if video and not first_chunk:
@@ -276,10 +354,21 @@ async def import_visual(
         finally:
             await subtitle.close()
     staged = None
+    twitch_source = None
+    if twitch_video_id:
+        twitch_source = await run_in_threadpool(channels.twitch_selected_source, db, twitch_video_id, str(channel_replay_id))
+        if twitch_source.get('project_id'):
+            return {'project_id': twitch_source['project_id'], 'analysis_run_id': None}
+        # Validate duration metadata before claiming the archive; download runs asynchronously in Studio worker.
+        try:
+            twitch_replay_media.duration_seconds(twitch_source.get('duration'))
+        except ValueError:
+            raise HTTPException(422, 'replay_download_failed') from None
+        db.rollback()  # Release the read transaction before BEGIN IMMEDIATE claim.
     if video:
         # 1.5.7: block before creating a project when local Whisper is required but missing.
         try:
-            staged = await _stage_for_gate(video, first_chunk, ext, srt_available=subtitle_bytes is not None, goal=goal)
+            staged = await _stage_for_gate(video, first_chunk, ext, subtitle_bytes=subtitle_bytes, goal=goal)
         except HTTPException:
             await video.close()
             raise
@@ -291,18 +380,43 @@ async def import_visual(
                 'end': float(source_window_end),
             }
         prefs = ImportOptions(
-            goal=goal, language=language, aspect=aspect, duration=duration, instruction=instruction,
+            goal=goal, replay_source='twitch_archive' if twitch_video_id else replay_source, language=language, aspect=aspect, duration=duration, instruction=instruction,
             platforms=platforms, auto_start=auto_start, portrait_style=portrait_style, html_template=html_template,
             recommended_template=recommended_template,
             branding={'outro_enabled': brand_outro_enabled},
             source_window=source_window,
         )
-        project = ProjectService(db).create_project(ProjectCreate(name=name.strip() or '智能剪辑', project_type=ProjectType.DEFAULT, source_url=url, settings={'creative': {'goal': goal}, 'smart_import': prefs.model_dump(), 'import_staging': not prefs.auto_start, 'creative_browser': browser, 'platforms': prefs.platforms, 'brand_outro_enabled': prefs.branding.outro_enabled}))
+        from backend.services.studio.models import import_project_data
+        data = import_project_data(name.strip() or '智能剪辑', prefs, url=url, browser=browser)
+        if prefs.replay_source:
+            data.settings['import_source'] = prefs.replay_source
+        if twitch_video_id and twitch_source:
+            data.settings['twitch_replay'] = {
+                'video_id': twitch_video_id,
+                'archive_id': str(channel_replay_id),
+                'duration': twitch_source.get('duration'),
+            }
+        if channel_replay_id:
+            from backend.services.replay_channels import claim
+            project, created = claim(db, replay_source.removesuffix('_file'), str(channel_replay_id), data)
+            if not created:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+                if video:
+                    await video.close()
+                return {'project_id': str(project.id), 'analysis_run_id': None}
+        else:
+            if isinstance(import_operation_id, str):
+                from backend.services.studio.import_receipts import operation_project_id
+                project = ProjectService(db).create_project(data, project_id=operation_project_id(import_operation_id))
+            else:
+                project = ProjectService(db).create_project(data)
     except BaseException:
         if staged is not None:
             staged.unlink(missing_ok=True)
         raise
     pid = str(project.id)
+    source_saved = False
     try:
         # mkdir inside the try: a failure here still runs the staging cleanup below.
         raw = store.directory(pid) / 'raw'
@@ -310,7 +424,7 @@ async def import_visual(
         if subtitle_bytes is not None:
             (raw / 'input.srt').write_bytes(subtitle_bytes)
             if not video:
-                # Upload carried an SRT but no local video yet (URL path); still stamp origin.
+                # Upload carried an SRT but no local video yet (URL / async Twitch path); still stamp origin.
                 from backend.services.studio import pipeline_resume
                 pipeline_resume.record_srt_origin(store.directory(pid) / 'metadata', 'attached')
         if video:
@@ -325,12 +439,16 @@ async def import_visual(
                         target.write(chunk)
             project.video_path = str(path)
             db.commit()
+            source_saved = True
             if subtitle_bytes is not None:
                 # P1 #6: user-attached SRT must survive 「从头重做」.
                 from backend.services.studio import pipeline_resume
                 pipeline_resume.record_srt_origin(
                     store.directory(pid) / 'metadata', 'attached', video=path,
                 )
+        elif twitch_video_id:
+            db.commit()
+            source_saved = True
         snapshot = None
         if features and len(features) <= 4000:
             try:
@@ -341,8 +459,14 @@ async def import_visual(
                 snapshot = parsed
         run_id = call(jobs.inspect_project, pid, prefs, url, browser, features=snapshot)
     except Exception:
-        project.status = 'failed'
-        db.commit()
+        if channel_replay_id and not source_saved:
+            # The archive remains selectable if staging fails before a usable source exists.
+            db.rollback()
+            import shutil
+            shutil.rmtree(store.directory(pid), ignore_errors=True)
+        else:
+            project.status = 'failed'
+            db.commit()
         raise
     finally:
         if staged is not None:
@@ -392,14 +516,244 @@ async def template_recommend(
     return recommend_template(url=url, header=blob)
 
 
+@router.get('/templates')
+def list_templates(include_remote: bool = True, locale: str | None = None):
+    """Return built-in, user-installed, and cached remote packaging templates."""
+    from backend.services.studio.templates import catalog
+    if include_remote:
+        catalog.trigger_background_sync()
+    return catalog.list_template_items(include_remote=include_remote, locale=locale)
+
+
+@router.post('/templates/sync')
+def sync_templates(force: bool = True, locale: str | None = None):
+    """Refresh remote template catalog metadata from GitHub Releases / configured URL."""
+    from backend.services.studio.templates import catalog
+    try:
+        catalog.sync_catalog(force=force)
+    except catalog.TemplateCatalogError as error:
+        raise HTTPException(502, str(error)) from None
+    return catalog.list_template_items(include_remote=True, locale=locale)
+
+
+@router.post('/templates/import')
+async def import_template_archive(archive: UploadFile = File(...)):
+    """Install a local .zip template pack into the user template directory."""
+    from backend.services.studio.templates import catalog
+    try:
+        blob = await archive.read(catalog.MAX_ARCHIVE_BYTES + 1)
+    finally:
+        await archive.close()
+    if not blob:
+        raise HTTPException(422, '请上传有效的模板 ZIP 文件')
+    try:
+        installed = catalog.install_from_archive(blob, source_url='local-upload')
+    except catalog.TemplateCatalogError as error:
+        raise HTTPException(422, str(error)) from None
+    return {'installed': installed.spec.id, 'version': installed.spec.effective_meta().package_version, **catalog.list_template_items(include_remote=True)}
+
+
+@router.get('/templates/clone/readiness')
+def template_clone_readiness():
+    """Report whether the configured AI model supports vision frame analysis for style cloning."""
+    from backend.services.studio.templates import cloner
+    return cloner.vision_readiness()
+
+
+@router.post('/templates/clone')
+async def start_template_clone(
+    reference_url: str = Form(default=''),
+    prompt_hint: str = Form(default=''),
+    depth_mode: str = Form(default='auto'),
+    file: UploadFile | None = File(default=None),
+    preview_file: UploadFile | None = File(default=None),
+):
+    """Start an async in-app AI style cloning job from a reference URL, local video, or prompt."""
+    from backend.services.studio.templates import cloner
+    mode = depth_mode if depth_mode in ('auto', 'on', 'off') else 'auto'
+    ref_path = None
+    prev_path = None
+    if file is not None:
+        raw = await file.read(52 * 1024 * 1024)
+        await file.close()
+        if raw:
+            tmp_dir = cloner.clone_jobs_root() / f'_upload_{uuid.uuid4().hex[:8]}'
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            ref_path = tmp_dir / 'upload.mp4'
+            ref_path.write_bytes(raw)
+    if preview_file is not None:
+        praw = await preview_file.read(52 * 1024 * 1024)
+        await preview_file.close()
+        if praw:
+            pdir = cloner.clone_jobs_root() / f'_preview_{uuid.uuid4().hex[:8]}'
+            pdir.mkdir(parents=True, exist_ok=True)
+            prev_path = pdir / 'preview_src.mp4'
+            prev_path.write_bytes(praw)
+    if not reference_url.strip() and ref_path is None and not prompt_hint.strip():
+        raise HTTPException(422, '请粘贴参考视频链接、上传本地视频或输入风格描述')
+    try:
+        return cloner.start_clone_job(
+            reference_url=reference_url.strip(),
+            reference_file=ref_path,
+            preview_file=prev_path,
+            prompt_hint=prompt_hint.strip(),
+            depth_mode=mode,  # type: ignore[arg-type]
+        )
+    except UserFacingError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.get('/templates/clone/{job_id}')
+def get_template_clone_status(job_id: str):
+    """Poll status, extracted frames, blueprint, and 3s preview URLs for a style clone job."""
+    from backend.services.studio.templates import cloner
+    try:
+        return cloner.get_clone_job(job_id)
+    except UserFacingError as error:
+        raise HTTPException(404, str(error)) from None
+
+
+class TemplateCloneRefineRequest(BaseModel):
+    variable_overrides: dict | None = None
+    instruction: str = ''
+
+
+@router.post('/templates/clone/{job_id}/refine')
+def refine_template_clone(job_id: str, body: TemplateCloneRefineRequest):
+    """Apply instant variable overrides or a 1-line natural-language tweak and refresh 3s preview."""
+    from backend.services.studio.templates import cloner
+    try:
+        return cloner.refine_clone_job(
+            job_id,
+            variable_overrides=body.variable_overrides,
+            instruction=body.instruction,
+        )
+    except UserFacingError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.post('/templates/clone/{job_id}/revert')
+def revert_template_clone(job_id: str):
+    """Undo the last refinement revision on an active style clone job."""
+    from backend.services.studio.templates import cloner
+    try:
+        return cloner.revert_clone_job(job_id)
+    except UserFacingError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+class TemplateCloneSaveRequest(BaseModel):
+    name_zh: str | None = None
+    name_en: str | None = None
+
+
+@router.post('/templates/clone/{job_id}/save')
+def save_template_clone(job_id: str, body: TemplateCloneSaveRequest):
+    """Persist the cloned template into user_templates and return the refreshed catalog."""
+    from backend.services.studio.templates import catalog, cloner
+    try:
+        saved = cloner.save_clone_job(job_id, name_zh=body.name_zh, name_en=body.name_en)
+    except UserFacingError as error:
+        raise HTTPException(422, str(error)) from None
+    return {**saved, **catalog.list_template_items(include_remote=True)}
+
+
+@router.get('/templates/clone/{job_id}/assets/{rel_path:path}')
+def template_clone_asset(job_id: str, rel_path: str):
+    """Serve temporary keyframes or 3s preview video for an active clone job."""
+    from backend.services.studio.templates import cloner
+    try:
+        asset = cloner.resolve_clone_asset(job_id, rel_path)
+    except UserFacingError:
+        raise HTTPException(404, '预览文件不存在') from None
+    media_type = {
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+        '.mp4': 'video/mp4',
+        '.webm': 'video/webm',
+    }.get(asset.suffix.lower(), 'application/octet-stream')
+    return FileResponse(asset, media_type=media_type)
+
+
+@router.get('/templates/{template_id}/export')
+def export_template(template_id: str):
+    """Export an installed template as a shareable .zip package."""
+    from fastapi.responses import Response
+    from backend.services.studio.templates import cloner
+    try:
+        filename, payload = cloner.export_template_zip(template_id)
+    except UserFacingError as error:
+        raise HTTPException(404, str(error)) from None
+    return Response(
+        content=payload,
+        media_type='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
+
+class TemplateVarsUpdateRequest(BaseModel):
+    vars: dict = Field(default_factory=dict)
+
+
+@router.put('/templates/{template_id}/vars')
+def update_template_vars(template_id: str, body: TemplateVarsUpdateRequest):
+    """Save per-template brand variable overrides (accent_color, font_scale, depth_enabled, etc.)."""
+    from backend.services.studio.templates import registry, user_vars
+    loaded = registry.get_loaded(template_id)
+    if loaded is None:
+        raise HTTPException(404, f'未找到模板: {template_id}')
+    merged = user_vars.write_user_vars(loaded.spec, body.vars)
+    return {'template_id': template_id, 'vars': merged}
+
+
+@router.post('/templates/{template_id}/install')
+def install_template(template_id: str):
+    """Download, verify SHA-256 + security contract, and hot-install a remote template."""
+    from backend.services.studio.templates import catalog
+    try:
+        installed = catalog.install_remote_template(template_id)
+    except catalog.TemplateCatalogError as error:
+        raise HTTPException(422, str(error)) from None
+    return {'installed': installed.spec.id, 'version': installed.spec.effective_meta().package_version, **catalog.list_template_items(include_remote=True)}
+
+
+@router.delete('/templates/{template_id}')
+def uninstall_template(template_id: str):
+    """Remove a user-installed template (built-in templates cannot be removed)."""
+    from backend.services.studio.templates import catalog
+    try:
+        catalog.uninstall_template(template_id)
+    except catalog.TemplateCatalogError as error:
+        raise HTTPException(404, str(error)) from None
+    return {'removed': template_id, **catalog.list_template_items(include_remote=True)}
+
+
+@router.get('/templates/{template_id}/assets/{filename}')
+def template_preview_asset(template_id: str, filename: str):
+    """Serve local preview poster/video for a built-in or user-installed template."""
+    from backend.services.studio.templates import catalog
+    asset = catalog.resolve_preview_asset(template_id, filename)
+    if asset is None:
+        raise HTTPException(404, '模板预览资源不存在')
+    media_type = {
+        'poster.webp': 'image/webp',
+        'preview.mp4': 'video/mp4',
+        'preview.webm': 'video/webm',
+    }.get(filename, 'application/octet-stream')
+    return FileResponse(asset, media_type=media_type)
+
+
 @router.get('/{project_id}')
 def workspace(project_id: str, db: Session = Depends(get_db)):
     project = project_or_404(project_id, db)
     from backend.services.studio import attempts
-    from backend.services.studio import pipeline_resume
+    from backend.services.studio import pipeline_resume, publishing
     data = attempts.public_workspace(call(store.recover, project_id))
     resume_point = pipeline_resume.resume_point_for_project(project_id)
-    return {**data, 'resume_point': resume_point, 'material_origin': 'sample' if (project.processing_config or {}).get('example') else 'user', 'example_version': (project.processing_config or {}).get('example_version'), 'jobs': [{k: v for k, v in j.items() if k not in ('instance', 'snapshot')} for j in data['jobs']]}
+    config = project.processing_config or {}
+    origin = 'obs' if config.get('import_source') == 'obs' else 'sample' if config.get('example') else 'user'
+    return {**data, 'resume_point': resume_point, 'material_origin': origin, 'import_source': config.get('import_source'), 'example_version': config.get('example_version'), 'jobs': [publishing.public_job(project_id, j) for j in data['jobs']]}
 
 @router.get('/{project_id}/source-preview')
 def source_preview_status(project_id: str, db: Session = Depends(get_db)):
@@ -499,7 +853,7 @@ def analyze_again(project_id: str, db: Session = Depends(get_db)):
 class RetryCommand(BaseModel):
     """The one retry command (#419): the backend validates the parent and creates the attempt."""
     model_config = ConfigDict(extra='forbid')
-    scope: Literal['analysis', 'variant']
+    scope: Literal['analysis', 'variant', 'project', 'failed_variants']
     variant_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     parent_attempt_id: Optional[str] = Field(default=None, pattern=r'^t-[a-z0-9-]{10,100}$')
     idempotency_key: str = Field(min_length=8, max_length=100, pattern=r'^[A-Za-z0-9_.:-]+$')
@@ -511,13 +865,17 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
     """Returns the attempt receipt. Same idempotency_key -> same receipt, dispatched once."""
     from backend.services.studio import attempts
     project = project_or_404(project_id, db)
-    retry = {'parent_attempt_id': body.parent_attempt_id, 'key': body.idempotency_key, 'fresh': bool(body.fresh)}
+    retry = {'parent_attempt_id': body.parent_attempt_id, 'key': body.idempotency_key, 'fresh': bool(body.fresh), 'scope': body.scope}
     if body.scope == 'variant':
         if not body.variant_id:
             raise HTTPException(422, '缺少成片版本')
         variant = call(jobs.retry_variant, project_id, body.variant_id, retry)
         receipt = attempts.by_key(call(store.read, project_id), body.idempotency_key) or attempts.current(call(store.read, project_id))
         return {'attempt': attempts.public(receipt) if receipt else None, 'variant': variant}
+    if body.scope == 'failed_variants':
+        run_id, variants = call(jobs.retry_failed_variants, project_id, retry)
+        receipt = attempts.by_key(call(store.read, project_id), body.idempotency_key) or attempts.current(call(store.read, project_id))
+        return {'ok': True, 'analysis_run_id': run_id, 'attempt': attempts.public(receipt) if receipt else None, 'variants': variants}
     config = project.processing_config or {}
     prefs = ImportOptions.model_validate(config['smart_import']) if 'smart_import' in config else ImportOptions.model_validate(Preferences.model_validate(config.get('creative', {})).model_dump())
     url = None
@@ -527,6 +885,12 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
         url = (project.project_metadata or {}).get('source_url')
         if not url:
             raise HTTPException(404, '原素材不存在，请重新导入')
+    if url is None and not body.fresh:
+        recovered = call(store.recover, project_id)
+        if jobs.resumable_failed_variants(recovered):
+            run_id, variants = call(jobs.retry_failed_variants, project_id, retry)
+            receipt = attempts.by_key(call(store.read, project_id), body.idempotency_key) or attempts.current(call(store.read, project_id))
+            return {'ok': True, 'analysis_run_id': run_id, 'attempt': attempts.public(receipt) if receipt else None, 'variants': variants}
     run_id = call(jobs.inspect_project, project_id, prefs, url, config.get('creative_browser'), retry=retry)
     receipt = attempts.by_key(call(store.read, project_id), body.idempotency_key)
     return {'ok': True, 'analysis_run_id': run_id, 'attempt': attempts.public(receipt) if receipt else None}
@@ -551,6 +915,17 @@ def correct_plan(project_id: str, body: ImportOptions, db: Session = Depends(get
             video = jobs.source(project_id)
             call(preflight.check, preflight.ResolvedInputs(video, video.parent / 'input.srt', entry='studio', goal=body.goal))
         previous_config = dict(project.processing_config or {})
+        saved = previous_config.get('smart_import') or {}
+        retained = {}
+        if 'html_template' not in body.model_fields_set:
+            # Editing another preference must keep the previous template. Explicit null clears it.
+            for key in ('html_template', 'recommended_template'):
+                if key not in body.model_fields_set and saved.get(key):
+                    retained[key] = saved[key]
+        if 'replay_source' not in body.model_fields_set and saved.get('replay_source'):
+            retained['replay_source'] = saved['replay_source']
+        if retained:
+            body = ImportOptions.model_validate({**body.model_dump(), **retained})
         project.processing_config = {**previous_config, 'smart_import': body.model_dump()}
         db.commit()
         try:
@@ -616,10 +991,11 @@ def output_variant_cover(project_id: str, variant_id: str, db: Session = Depends
     from backend.services.studio import publish_kit
     project_or_404(project_id, db)
     variant, job = _variant_job(project_id, variant_id)
-    path, _ = publish_kit.cover_file(project_id, job['job_id'], variant['strategy_id'])
+    path, _ = publish_kit.cover_file(project_id, job['job_id'], variant['strategy_id'],variant_id)
     if path is None:
         raise HTTPException(404, '封面尚未生成')
-    return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+    return FileResponse(path, media_type='image/jpeg', filename=f"{job['job_id']}-cover.jpg",
+                        content_disposition_type='inline', headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/{project_id}/output-variants/{variant_id}/cover/ai')
@@ -630,12 +1006,56 @@ def redesign_output_variant_cover(project_id: str, variant_id: str, db: Session 
     cfg = cover.load_config()
     if not (cfg.enabled and cfg.configured):
         raise HTTPException(409, '请先在设置里开启 AI 封面并选择图像模型')
-    if not cfg.allow_send_frame:
-        raise HTTPException(409, '请先在设置里允许发送参考帧')
     job = call(jobs.request_ai_cover, project_id, variant_id)
     if job is None:
         raise HTTPException(409, '请先检查 AI 封面设置')
     return job
+
+
+class CoverRedesignBody(BaseModel):
+    title: str | None = None
+    design: CoverOptions | None = None
+    allow_reference_once: bool = False
+
+
+@router.get('/{project_id}/output-variants/{variant_id}/cover/design')
+def get_variant_cover_design(project_id: str, variant_id: str, db: Session = Depends(get_db)):
+    from backend.services.studio import publish_kit
+
+    project_or_404(project_id, db)
+    variant, job = _variant_job(project_id, variant_id)
+    meta = publish_kit._metadata(
+        publish_kit.cd_meta_path(project_id, job["job_id"], variant["strategy_id"], variant_id)
+    )
+    brief = meta.get("brief") or {}
+    return dict(
+        frame_locked=brief.get("source", {}).get("allow_alternate_frame") is False,
+        options=meta.get("options"),
+        headline=brief.get("copy", {}).get("exact_text"),
+        candidate_times=[c["time"] for c in brief.get("source", {}).get("candidates", [])],
+        warning=meta.get("fallback_reason"),
+    )
+
+
+@router.post('/{project_id}/output-variants/{variant_id}/cover/regenerate')
+def regenerate_output_variant_cover(
+    project_id: str, variant_id: str, body: CoverRedesignBody | None = None, db: Session = Depends(get_db)
+):
+    project_or_404(project_id, db)
+    _, job = _variant_job(project_id, variant_id)
+    task = call(
+        jobs.request_ai_cover,
+        project_id,
+        variant_id,
+        job["job_id"],
+        allow_local=True,
+        options=body.design if body else None,
+        title=body.title if body else None,
+        allow_reference_once=bool(body.allow_reference_once) if body else False,
+    )
+    if task is None:
+        raise HTTPException(409, "成片版本已更新，请刷新重试")
+    return task
 
 
 @router.get('/{project_id}/output-variants/{variant_id}/cover/ai')
@@ -651,20 +1071,42 @@ def update_output_variant_post(project_id: str, variant_id: str, body: PostCopy,
     return call(jobs.update_post, project_id, variant_id, body)
 
 
+@router.put('/{project_id}/jobs/{job_id}/post')
+def update_export_post(project_id: str, job_id: str, body: PostCopy, db: Session = Depends(get_db)):
+    from backend.services.studio import publishing
+    project_or_404(project_id, db)
+    return call(publishing.save_export_post, project_id, job_id, body)
+
+
+@router.get('/{project_id}/jobs/{job_id}/kit')
+def export_job_kit(project_id: str, job_id: str, db: Session = Depends(get_db)):
+    from backend.services.studio import publishing
+    project_or_404(project_id, db)
+    job = call(publishing.completed_job, call(store.read, project_id), job_id)
+    cover = publishing.export_cover_file(project_id, job)
+    return _kit_response(project_id, job, cover if cover.is_file() else None, publishing.export_post(job),
+                         'Studio', english=(job.get('snapshot') or {}).get('language') == 'en')
+
+
 @router.get('/{project_id}/output-variants/{variant_id}/kit')
 def output_variant_kit(project_id: str, variant_id: str, db: Session = Depends(get_db)):
-    from urllib.parse import quote
     from backend.services.platform_strategy import platform_strategy
     from backend.services.studio import publish_kit
     project_or_404(project_id, db)
     variant, job = _variant_job(project_id, variant_id)
+    cover, _ = publish_kit.cover_file(project_id, job['job_id'], variant['strategy_id'],variant_id)
+    post = variant.get('post') or {'title': (job.get('result') or {}).get('title', '')}
+    strategy = platform_strategy(variant['strategy_id'])
+    return _kit_response(project_id, job, cover, post, strategy.label, english=strategy.audience_language == 'en')
+
+
+def _kit_response(project_id, job, cover, post, label, *, english):
+    from urllib.parse import quote
+    from backend.services.studio import publish_kit
     video = store.directory(project_id) / 'output' / 'studio' / f"{job['job_id']}.mp4"
     if not video.is_file():
         raise HTTPException(404, '成片文件已移除')
-    cover, _ = publish_kit.cover_file(project_id, job['job_id'], variant['strategy_id'])
-    post = variant.get('post') or {'title': (job.get('result') or {}).get('title', '')}
-    strategy = platform_strategy(variant['strategy_id'])
-    path, name = publish_kit.kit_file(video, cover, post, strategy.label, english=strategy.audience_language == 'en')
+    path, name = publish_kit.kit_file(video, cover, post, label, english=english)
     return FileResponse(path, media_type='application/zip', headers={'Content-Disposition': f"attachment; filename*=UTF-8''{quote(name)}"},
                         background=BackgroundTask(path.unlink, missing_ok=True))
 
@@ -691,7 +1133,12 @@ def create_draft(project_id: str, body: CreateDraft, db: Session = Depends(get_d
     scenes = [Scene(id=uuid.uuid4().hex, label=by_id[cid].title, start=by_id[cid].start_time, end=by_id[cid].end_time) for cid in body.clip_ids]
     project = project_or_404(project_id, db)
     prefs = (project.processing_config or {}).get('creative', {})
-    draft = Draft(id=uuid.uuid4().hex, title=body.title, scenes=scenes, origin='legacy', language=prefs.get('language', 'source'), aspect=prefs.get('aspect') or 'original')
+    aspect = prefs.get('aspect') or 'original'
+    draft = Draft(
+        id=uuid.uuid4().hex, title=body.title, scenes=scenes, origin='legacy',
+        language=prefs.get('language', 'source'), aspect=aspect,
+        layout='blur' if aspect == 'portrait' else 'fit',
+    )
     call(validate_draft, project_id, draft)
     store.directory(project_id).mkdir(parents=True, exist_ok=True)
     import hashlib
@@ -751,13 +1198,28 @@ def rewrite(project_id: str, body: RewriteRequest, db: Session = Depends(get_db)
     return candidate
 
 @router.get('/{project_id}/subtitles')
-def subtitles(project_id: str, db: Session = Depends(get_db)):
-    """Subtitle cues in seconds, for the editor's styled preview overlay."""
+def subtitles(project_id: str, db: Session = Depends(get_db), draft_id: Optional[str] = None,
+              width: int = Query(1080, ge=1, le=32768), height: int = Query(1920, ge=1, le=32768),
+              style: Literal['clean', 'box', 'bold', 'accent'] = 'clean'):
+    """Preview readable pages on the source clock, including saved translated captions."""
     from backend.pipeline.quality import to_seconds
-    from backend.services.publish_export import _load_srt_entries
+    from backend.services.publish_export import _load_srt_entries, subtitle_line_limit
+    from backend.services.studio.caption_layout import timed_screens
     project_or_404(project_id, db)
-    entries = _load_srt_entries(project_id)
-    return {'cues': [{'start': to_seconds(e['start_time']), 'end': to_seconds(e['end_time']), 'text': e.get('text', '')} for e in entries]}
+    package = None
+    if draft_id:
+        draft = next((d for d in store.read(project_id)['drafts'] if d['id'] == draft_id), None)
+        package = (draft or {}).get('packaging')
+    if package and package.get('cues'):
+        rows = [(c['start'], c['end'], c['text']) for c in package['cues']]
+    else:
+        rows = [(to_seconds(e['start_time']), to_seconds(e['end_time']), e.get('text') or '')
+                for e in _load_srt_entries(project_id)]
+    limit = subtitle_line_limit(width, height, style)
+    return {'cues': [{'start': a, 'end': b, 'text': page.replace('\\N', '\n')}
+                     for start, end, text in rows if end > start
+                     for a, b, page, _ in timed_screens(text, start, end, limit)]}
+
 
 @router.get('/framing/status')
 def framing_status():
@@ -787,6 +1249,43 @@ def auto_frame(project_id: str, body: Draft, db: Session = Depends(get_db)):
         capture_studio_exception(error, 'auto_frame')
         raise HTTPException(502, '自动取景失败，可手动调整取景位置') from None
 
+
+@router.post('/{project_id}/trim-silences')
+def trim_silences(
+    project_id: str,
+    body: Draft,
+    min_silence_sec: float = Query(0.70, ge=0.3, le=3.0),
+    keep_pad_sec: float = Query(0.14, ge=0.04, le=0.5),
+    db: Session = Depends(get_db),
+):
+    """Detect and trim long silent pauses in the draft's scenes. Pure analysis: nothing is saved."""
+    from backend.pipeline.quality import to_seconds
+    from backend.services.publish_export import _load_srt_entries
+    from backend.services.studio import silence_trim
+    project_or_404(project_id, db)
+    video = call(jobs.source, project_id)
+    extra_cues: list[tuple[float, float]] = []
+    if not (body.packaging and body.packaging.cues):
+        try:
+            for entry in _load_srt_entries(project_id):
+                start = to_seconds(entry.get('start_time'))
+                end = to_seconds(entry.get('end_time'))
+                if end > start:
+                    extra_cues.append((start, end))
+        except Exception:  # noqa: BLE001 - speech guard is optional when no SRT exists
+            extra_cues = []
+    try:
+        return silence_trim.trim_draft_silences(
+            video,
+            body,
+            extra_cues=extra_cues,
+            min_silence_sec=min_silence_sec,
+            keep_pad_sec=keep_pad_sec,
+        )
+    except Exception as error:
+        capture_studio_exception(error, 'trim_silences')
+        raise HTTPException(502, '去停顿分析失败，请稍后重试') from None
+
 @router.post('/{project_id}/drafts/{draft_id}/export')
 def export(project_id: str, draft_id: str, body: ExportDraftRequest | None = None, db: Session = Depends(get_db)):
     project_or_404(project_id, db)
@@ -805,6 +1304,9 @@ def export(project_id: str, draft_id: str, body: ExportDraftRequest | None = Non
     )
     if variant:
         return call(jobs.export, project_id, draft, brand_outro=bool(variant.get('branding', {}).get('outro_enabled', True)), **jobs.template_export_kwargs(variant))
+    if (draft.aspect == 'portrait' and draft.html_template
+            and not any(item.get('draft_id') == draft_id for item in state.get('output_variants', []))):
+        return call(jobs.export, project_id, draft, html_template=draft.html_template)
     return call(jobs.export, project_id, draft)
 
 @router.get('/{project_id}/exports/{job_id}/video')

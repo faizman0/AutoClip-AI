@@ -201,7 +201,7 @@ test('install prompt copy exists in all 8 languages', () => {
     '没有字幕的视频，第一次要下载本地转写组件（约 220 MB，国内网络约 15 分钟）。不想等可以改用云端转写。',
     '没有字幕的视频，第一次要下载本地转写组件（约 220 MB，国内网络约 15 分钟）。']
     const slowNetwork = ['视频没有字幕，需要本地转写组件（约 220 MB，国内约 15 分钟），或改用云端转写。', ...keys.slice(-2)]
-  for (const lang of ['en', 'es', 'fr', 'ja', 'ko', 'pt', 'ru', 'zh']) {
+  for (const lang of ['zh', 'zh-TW', 'en', 'ja', 'ko', 'es', 'pt', 'ru', 'fr', 'id', 'tr', 'vi', 'de', 'it', 'pl', 'th', 'nl', 'uk', 'hi', 'ar']) {
     const data = JSON.parse(fs.readFileSync(path.resolve(__dirname, `../src/i18n/locales/${lang}.json`), 'utf8'))
     for (const key of keys) assert.ok(typeof data[key] === 'string' && data[key].length > 0, `${lang}: ${key}`)
     if (lang !== 'zh') {
@@ -1515,7 +1515,7 @@ function mount({ readiness, importImpl, dropZone = false, autostart = false, spe
     antd: { Select: () => null },
     'react-router-dom': { useNavigate: () => navigate },
     '../../ui': { Btn, Segmented: () => null, Dialog: () => null, StatusDot: ({ label }) => h('span', null, label) },
-    './PlatformPicker': { default: () => null },
+    './LiveReplayPicker': { default: () => null }, './PlatformPicker': { default: () => null },
     './api': { studioApi: { inspectUrl: async () => ({ title: 't', duration: 60, preview_route: 'platform_subtitle', has_manual_subtitle: true, has_audio: true }), readiness, readinessProbe: signal => readiness(signal), import: body => { calls.push(body); return importImpl(body) } }, ...realErrorText },
     '../../analytics/studio': { trackQuickOutputPlatforms() {}, trackAsrReadiness() {}, trackOneClickStarted() {}, trackImportPreviewShown() {}, trackOneClickUndone() {}, trackAutoChoiceOverridden() {} },
     '../../analytics/workflow': { telemetryId: () => 't-importflow-aaaaaaaa' },
@@ -1523,7 +1523,6 @@ function mount({ readiness, importImpl, dropZone = false, autostart = false, spe
     '../../analytics/experience': { trackExperience() {} },
     './TemplatePicker': { default: () => null, templateImportFields: () => ({}) },
     './StyleProbeLine': { default: () => null },
-    './ReadinessLine': { default: 'readiness-line' },
     './editingStyleSession': { readStyle: () => ({ key: '', result: null }) },
     './types': { defaultImportOptions: { goal: 'auto', language: 'source', aspect: null, duration: null, instruction: '' } },
     './ImportPreferences': { default: () => null },
@@ -1534,7 +1533,7 @@ function mount({ readiness, importImpl, dropZone = false, autostart = false, spe
     './importPreferencesStore': { readImportPreferences: () => null },
     './UrlPreview': { default: 'url-preview', shouldSuggestFirstWindow: () => false },
     './studio.css': {}, './quick-output.css': {},
-    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null },
+    '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null }, '../settings/OutputBrandingSetting': { OutputBrandingSwitch: () => null },
   }
   // with autostart the real pasteStart decides, so a global paste really reaches arm and its lock.
   if (autostart) delete mocks['./pasteStart']
@@ -1585,7 +1584,7 @@ test('R20 #166: while submit re-probes readiness the form is locked and nothing 
   act(() => view.root.unmount())
 })
 
-for (const [code, label] of [['whisper_not_installed', '需要先安装本地转写'], ['whisper_installing', '等待安装完成']]) {
+for (const [code, label] of [['whisper_not_installed', '选择字幕来源'], ['whisper_installing', '等待安装完成']]) {
   test(`R20 #167: a coded 422 (${code}) renders the ${label} dialog in the page`, async () => {
     // The backend still reports the refused state on the next poll (a ready poll would continue by itself, #232).
     const view = await render({ readiness: thenReport(() => check(code)), importImpl: async () => { throw axios422({ code, message: 'whatever the backend says' }) } })
@@ -1767,7 +1766,7 @@ test('R24 #232: a failed install offers retry (restarts it and waits again) and 
   await clock.advance(2000)
   assert.match(view.host.textContent, /安装或模型下载失败/)
   await act(async () => { button(view.host, '打开转写设置').click() })
-  assert.deepEqual(went, ['/settings?section=speech'])
+  assert.deepEqual(went, ['/settings?section=speech&return_import=1'])
   await act(async () => { button(view.host, '重试').click() }); await act(async () => {}); await act(async () => {})
   assert.equal(installs.length, 1, 'retry restarts the install')
   assert.equal(button(view.host, '重试'), undefined, 'back to waiting after retry')
@@ -1808,7 +1807,7 @@ test('#349: from model_missing (no READY first): 一键安装 -> download -> don
     importImpl: async body => { imports.push(body); return { project_id: 'p' } } })
   await dropFile(view.host, 'talk.mp4')
   await act(async () => { startButton(view.host).click() }); await act(async () => {})
-  assert.equal(view.host.querySelector('[role=alertdialog]').getAttribute('aria-label'), '需要先安装本地转写')
+  assert.equal(view.host.querySelector('[role=alertdialog]').getAttribute('aria-label'), '选择字幕来源')
   assert.equal(imports.length, 0)
   await act(async () => { button(view.host, '一键安装').click() }); await act(async () => {}); await act(async () => {})
   assert.deepEqual(downloads, ['small'])

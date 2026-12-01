@@ -9,12 +9,22 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from contextlib import nullcontext
 from collections.abc import Callable
 from typing import Any
 
+from backend.core.job_budget import (JobDurationExceeded, budget_expired, clip_job_active,
+                                     clip_job_read_timeout, clip_step_budget)
+from backend.core.llm_stream import buffered_completion
+from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted, checkpoint
 from backend.services.studio.models import Packaging
 
 logger = logging.getLogger(__name__)
+
+PACKAGING_BUDGET_SEC = 300
+TRANSLATION_RESERVE_SEC = 60
+FIRST_STRUCTURED_LIMIT_SEC = 120
 
 CJK = re.compile(r'[㐀-鿿]')
 KANA = re.compile(r'[぀-ヿ]')
@@ -52,7 +62,7 @@ def _items(value) -> list[dict]:
     # Model lists sometimes hold bare strings or come back as one object: keep only the objects.
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 LATIN = re.compile(r'[A-Za-z]')
-TITLE_LIMIT = {'zh': 12, 'en': 36}
+TITLE_LIMIT = {'zh': 12, 'en': 36, 'ja': 16}
 TAG_LIMIT = 10
 MAX_TAGS = 5
 MAX_SEGMENT_LINES = 12  # translated sentences may span short ASR rows; reject only paragraph-sized lumps
@@ -128,12 +138,19 @@ def source_language(texts: list[str]) -> str:
     joined = ''.join(texts)
     cjk, latin = len(CJK.findall(joined)), len(LATIN.findall(joined))
     if len(KANA.findall(joined)) >= max(5, cjk * 0.1):
-        return 'other'  # Japanese: kanji alone must not pass for Chinese
+        return 'ja'  # Japanese: kanji alone must not pass for Chinese
     if cjk >= max(10, latin * 0.5):
         return 'zh'
     if latin >= 20 and cjk < latin * 0.05:
         return 'en'
     return 'other'
+
+
+def effective_audience_language(strategy_audience: str, src: str, *, burned_language: str | None = None) -> str:
+    """Keep Japanese on global English-default platforms unless burned English captions already target English viewers."""
+    if strategy_audience == 'en' and src == 'ja' and burned_language != 'en':
+        return 'ja'
+    return strategy_audience
 
 
 def draft_lines(entries: list[dict[str, Any]], scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -163,9 +180,10 @@ def _fallback_title(draft: dict[str, Any], language: str) -> list[str]:
     import textwrap
     text = _clean(draft.get('hook') or draft.get('title') or '')
     # Width follows the title's own language: an English title on a Chinese platform is not cut at 12.
-    own = 'zh' if source_language([text]) == 'zh' else 'en'
+    detected = source_language([text])
+    own = detected if detected in ('zh', 'ja') else 'en'
     from backend.services.studio.caption_layout import lines_for
-    wrap = lambda t: lines_for(t, TITLE_LIMIT[own]) if own == 'zh' else textwrap.wrap(t, width=TITLE_LIMIT[own], break_long_words=True)  # noqa: E731
+    wrap = lambda t: lines_for(t, TITLE_LIMIT[own]) if own in ('zh', 'ja') else textwrap.wrap(t, width=TITLE_LIMIT[own], break_long_words=True)  # noqa: E731
     # Keep whole clauses: two lines of the first clauses read better than a line cut mid-phrase.
     clauses = [c for c in re.split(r'(?<=[，。：；！？、,:;!?—])', text) if c.strip()]
     kept = ''
@@ -231,7 +249,7 @@ def key_phrase(text: str, original: str = '') -> str:
         if phrase and phrase != cleaned and phrase in cleaned and not phrase.startswith(tuple('的了着过')):
             return phrase[:8]
         return ''
-    words = re.findall(r"[A-Za-z][A-Za-z']*", cleaned)
+    words = re.findall(r"[^\W\d_](?:[^\W\d_']|'(?=[^\W\d_]))*", cleaned)
     content = [word for word in words if word.lower() not in _EN_STOP and len(word) > 3]
     chosen = content[-1] if content else (words[-1] if words else '')
     if chosen and chosen != cleaned:
@@ -374,10 +392,11 @@ def _stamp_cues(payload: dict) -> dict:
 
 def build_packaging(draft: dict[str, Any], lines: list[dict[str, Any]], strategy, *, burned: bool = False,
                     burned_language: str | None = None, known_names: str = '', call: Callable[[str, dict], dict] | None = None,
-                    avoid_palettes: tuple[str, ...] = ()) -> dict[str, Any]:
+                    avoid_palettes: tuple[str, ...] = (), allow_model: bool = True) -> dict[str, Any]:
     """Packaging dict for `Draft.packaging`; never raises for model problems."""
-    template, audience = strategy.template, strategy.audience_language
+    template = strategy.template
     src = source_language([line['text'] for line in lines])
+    audience = effective_audience_language(strategy.audience_language, src, burned_language=burned_language)
     # Captions already in the picture replace ours only when the audience reads them: Chinese
     # captions on a Chinese talk need nothing more for Douyin but English ones for TikTok; English
     # captions on a Japanese talk (read from the frame, else assumed to follow the speech) are
@@ -390,7 +409,11 @@ def build_packaging(draft: dict[str, Any], lines: list[dict[str, Any]], strategy
     fallback_title = [line for line in _fallback_title(draft, audience) if not foreign_for(audience, line)]
     fallback = {**base, 'title_lines': fallback_title, 'fallback': True,
                 'cues': [] if not captions or translate else [{'start': l['start'], 'end': l['end'], 'text': l['text'][:600], 'original': ''} for l in lines]}
-    if not lines:
+    if translate and not burned:
+        fallback['cues'] = source_cues(lines, audience)
+        if fallback['cues']:
+            fallback['fallback_captions'] = 'source'
+    if not lines or not allow_model:
         return _stamp_cues(fallback)
     if call is None:
         from backend.services.studio.intelligence import text_json as call
@@ -401,25 +424,50 @@ def build_packaging(draft: dict[str, Any], lines: list[dict[str, Any]], strategy
                'known_names': known_names[:300], 'lines': [{'id': i, 'text': l['text']} for i, l in enumerate(lines)]}
     # Short ASR rows make the segment contract easy to break once; a second try with the reason
     # usually fixes it, and losing the whole package (captions included) costs far more.
+    reserve = 0
+    if translate and clip_job_active():
+        reserve = min(TRANSLATION_RESERVE_SEC, clip_job_read_timeout(PACKAGING_BUDGET_SEC) / 5)
+    structured_window = clip_job_read_timeout(PACKAGING_BUDGET_SEC) - reserve if clip_job_active() else 0
+    first_limit = min(FIRST_STRUCTURED_LIMIT_SEC, structured_window / 2) if structured_window >= 60 else None
+    retry_buffered = False
+    can_translate = True
     for attempt in range(2):
         try:
-            result = call(PROMPT, payload)
+            started = time.monotonic()
+            attempt_limit = first_limit if attempt == 0 else None
+            deadline = clip_step_budget(attempt_limit or PACKAGING_BUDGET_SEC, reserve_seconds=reserve) if attempt_limit or reserve else nullcontext()
+            with deadline:
+                try:
+                    checkpoint()
+                    with buffered_completion() if retry_buffered else nullcontext():
+                        result = call(PROMPT, payload)
+                    checkpoint()
+                except JobDurationExceeded:
+                    logger.warning('Packaging deadline phase=structured attempt=%d rows=%d elapsed_ms=%d',
+                                   attempt + 1, len(lines), round((time.monotonic() - started) * 1000))
+                    if not (attempt_limit or reserve) or not budget_expired():
+                        raise
+                    if attempt_limit:
+                        retry_buffered = True
+                        continue
+                    break
             return _stamp_cues(_validated(result, lines, base, translate, burned, known_names, draft, avoid_palettes, captions))
+        except (JobDurationExceeded, JobStopped, ProjectDeleted, ServiceRestarted):
+            raise
         except (ValueError, TypeError) as error:
-            logger.warning('Packaging response rejected (attempt %d): %s', attempt + 1, error)
+            logger.warning('Packaging response rejected phase=structured attempt=%d type=%s', attempt + 1, type(error).__name__)
             payload = {**payload, 'previous_error': f'上一次返回不合格：{error}。请严格按规则重新返回。'}
         except Exception as error:  # noqa: BLE001 - packaging must never block output
             logger.warning('Packaging fell back: %s', type(error).__name__)
+            can_translate = False
             break
-    if translate:
-        # Last resort for foreign-language audiences: plain line-by-line translation, so the
-        # version still gets captions in its own language instead of none (or the source's).
-        fallback['cues'] = _translated_rows(lines, audience, call, keep_original=template == 'interview_zh' and not burned,
-                                             protected_terms=_protected_terms(draft, lines, audience))
-        if not fallback['cues'] and not burned:
-            # A rejected model response must not turn an English interview into a captionless
-            # video. Keep readable source rows and disclose the loss of translation in the UI.
-            fallback['cues'] = source_cues(lines, audience)
+    if translate and can_translate:
+        # Both the translation and the structured attempt spend the original batch budget.
+        checkpoint()
+        translated = _translated_rows(lines, audience, call, keep_original=template == 'interview_zh' and not burned,
+                                      protected_terms=_protected_terms(draft, lines, audience))
+        if translated:
+            fallback.update(cues=translated, fallback_captions='translated')
     return _stamp_cues(fallback)
 
 
@@ -430,13 +478,15 @@ def source_cues(lines: list[dict[str, Any]], audience: str) -> list[dict[str, An
 
 def _translated_rows(lines: list[dict[str, Any]], audience: str, call, *, keep_original=False,
                      protected_terms: list[str] | None = None) -> list[dict[str, Any]]:
-    language = {'zh': '简体中文', 'en': 'English'}[audience]
+    language = {'zh': '简体中文', 'en': 'English', 'ja': '日本語'}[audience]
+    started = time.monotonic()
     try:
         result = call(f'把 lines 逐条翻译成{language}，口语自然，不合并、不遗漏，不添加事实。'
                       'protected_terms 中的原文专名和术语在译文中必须保留拼写，不猜测音译或改成地名。'
                       '每个输入 id 必须恰好返回一次。返回 {"lines":[{"id":0,"text":"..."}]}',
                       {'protected_terms': protected_terms or [],
                        'lines': [{'id': i, 'text': line['text']} for i, line in enumerate(lines)]})
+        checkpoint()
         rows = (result or {}).get('lines') if isinstance(result, dict) else None
         if not isinstance(rows, list) or len(rows) != len(lines):
             return []
@@ -454,6 +504,12 @@ def _translated_rows(lines: list[dict[str, Any]], audience: str, call, *, keep_o
             _check_preserved_terms(line['text'], _clean(row)[:600], protected_terms or [])
         return [{'start': l['start'], 'end': l['end'], 'text': _clean(r)[:600],
                  'original': l['text'][:900] if keep_original else ''} for l, r in zip(lines, rows)]
+    except JobDurationExceeded:
+        logger.warning('Packaging deadline phase=translation rows=%d elapsed_ms=%d',
+                       len(lines), round((time.monotonic() - started) * 1000))
+        raise
+    except (JobStopped, ProjectDeleted, ServiceRestarted):
+        raise
     except Exception as error:  # noqa: BLE001
         logger.warning('Row translation failed: %s', type(error).__name__)
         return []
@@ -571,11 +627,11 @@ def _validated(result, lines, base, translate, burned, known_names, draft, avoid
         # Models often return one long line: keep their wording when it fits two lines, breaking
         # Chinese at punctuation / natural joints and Latin at spaces, never through a word.
         from backend.services.studio.caption_layout import lines_for
-        joined = ('' if audience == 'zh' else ' ').join(titles)
-        cap = 16 if audience == 'zh' else 40
+        joined = ('' if audience in ('zh', 'ja') else ' ').join(titles)
+        cap = 16 if audience == 'zh' else (20 if audience == 'ja' else 40)
         chars = min(cap, max(limit, len(joined) / 2 + 4))  # balanced two lines with slack for word boundaries
         # lines_for works in display width (CJK 1, Latin 0.55); convert the character budget.
-        rewrapped = lines_for(joined, chars if audience == 'zh' else chars * 0.55)
+        rewrapped = lines_for(joined, chars if audience in ('zh', 'ja') else chars * 0.55)
         titles = rewrapped if 0 < len(rewrapped) <= 2 and all(len(t) <= cap for t in rewrapped) else []
     if not titles:
         titles = [line for line in _fallback_title(draft, audience) if not foreign_for(audience, line)]
@@ -599,7 +655,7 @@ def _validated(result, lines, base, translate, burned, known_names, draft, avoid
             # Merged sentence segments spread word timing over 20 s+ and drift from the audio.
             cues = [{'start': l['start'], 'end': l['end'], 'text': l['text'][:600], 'original': '', 'lines': (i, i)}
                     for i, l in enumerate(lines)]
-        if burned or audience == 'en':
+        if burned or audience in ('en', 'ja'):
             for cue in cues:
                 # Burned: the picture already carries a caption, never stack a third line.
                 # English: its templates show English only, so the source text is not kept either.

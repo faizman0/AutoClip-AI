@@ -43,7 +43,19 @@ def _silence_download_progress() -> None:
 
 OFFICIAL_ENDPOINT = "https://huggingface.co"
 MIRROR_ENDPOINT = "https://hf-mirror.com"
-MODEL_SOURCES = ("auto", "huggingface", "hf-mirror")
+MODELSCOPE_ENDPOINT = "https://modelscope.cn"
+MODEL_SOURCES = ("auto", "huggingface", "hf-mirror", "modelscope")
+_MODELSCOPE_REQUIRED_FILES = (
+    "model.bin",
+    "config.json",
+    "tokenizer.json",
+    "vocabulary.txt",
+    "vocabulary.json",
+    "preprocessor_config.json",
+)
+_MODELSCOPE_CHUNK_BYTES = 256 * 1024
+_MODELSCOPE_READ_TIMEOUT = 30.0
+_HF_STALL_TIMEOUT_SEC = 45.0
 
 
 PROBE_TIMEOUT = 3.0
@@ -84,8 +96,13 @@ def model_source() -> str:
 def _reachable(endpoint: str, timeout: float = PROBE_TIMEOUT) -> bool:
     """Cheap HEAD probe so a blocked huggingface.co costs seconds, not a full download timeout."""
     import urllib.request
+    probe_url = (
+        endpoint.rstrip("/") + "/models/Systran/faster-whisper-base/resolve/master/config.json"
+        if endpoint.rstrip("/") == MODELSCOPE_ENDPOINT
+        else endpoint.rstrip("/") + "/api/models?limit=1"
+    )
     try:
-        request = urllib.request.Request(endpoint.rstrip("/") + "/api/models?limit=1", method="HEAD")
+        request = urllib.request.Request(probe_url, method="HEAD")
         with urllib.request.urlopen(request, timeout=timeout):
             return True
     except Exception as error:  # noqa: BLE001 - HTTPError still means the host answered
@@ -100,14 +117,106 @@ def download_plan() -> List[tuple]:
         return [("huggingface", OFFICIAL_ENDPOINT)]
     if source == "hf-mirror":
         return [("hf-mirror", MIRROR_ENDPOINT)]
+    if source == "modelscope":
+        return [("modelscope", MODELSCOPE_ENDPOINT)]
     custom = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
     if custom:
         return [("custom", custom)]
-    # auto: probe the official hub; when it is unreachable (typical in mainland China) start
-    # with hf-mirror and keep the official one as the fallback.
-    if not _reachable(OFFICIAL_ENDPOINT) and _reachable(MIRROR_ENDPOINT):
-        return [("hf-mirror", MIRROR_ENDPOINT), ("huggingface", OFFICIAL_ENDPOINT)]
+    # auto: probe the official hub; when it is unreachable (typical in mainland China),
+    # prefer ModelScope first (direct China CDN, avoids hf-mirror 302 -> xethub.hf.co stalls),
+    # then fall back to hf-mirror and finally the official hub.
+    if not _reachable(OFFICIAL_ENDPOINT):
+        plan: List[tuple] = []
+        if _reachable(MODELSCOPE_ENDPOINT):
+            plan.append(("modelscope", MODELSCOPE_ENDPOINT))
+        if _reachable(MIRROR_ENDPOINT):
+            plan.append(("hf-mirror", MIRROR_ENDPOINT))
+        if plan:
+            plan.append(("huggingface", OFFICIAL_ENDPOINT))
+            return plan
     return [("huggingface", OFFICIAL_ENDPOINT), ("hf-mirror", MIRROR_ENDPOINT)]
+
+
+def _download_from_modelscope(
+    repo_id: str,
+    model_cache_dir: Path,
+    *,
+    progress_cb=None,
+) -> str:
+    """Fetch faster-whisper files directly from ModelScope into the standard HF snapshot layout.
+
+    Avoids ``hf-mirror.com`` 302 redirects to ``cas-bridge.xethub.hf.co`` that stall at 0 bytes
+    on mainland China networks, while producing a normal snapshot recognized by
+    ``get_local_model_path()`` and ``faster_whisper`` offline.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api_url = f"{MODELSCOPE_ENDPOINT}/api/v1/models/{repo_id}/repo/files"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "AutoClip/1.6.5"})
+    with urllib.request.urlopen(req, timeout=_MODELSCOPE_READ_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    raw_files = (payload.get("Data") or {}).get("Files") or []
+    wanted = [
+        item for item in raw_files
+        if isinstance(item, dict)
+        and item.get("Name") in _MODELSCOPE_REQUIRED_FILES
+        and int(item.get("Size") or 0) > 0
+    ]
+    names = {item["Name"] for item in wanted}
+    if not ({"model.bin", "config.json", "tokenizer.json"} <= names) or not any(
+        n.startswith("vocabulary.") for n in names
+    ):
+        raise ModelDownloadFailed("corrupt")
+
+    snapshot = model_cache_dir / "snapshots" / "modelscope"
+    snapshot.mkdir(parents=True, exist_ok=True)
+    total_bytes = sum(int(item["Size"]) for item in wanted)
+    downloaded_bytes = 0
+
+    for item in sorted(wanted, key=lambda row: int(row["Size"])):
+        name = item["Name"]
+        expected = int(item["Size"])
+        target = snapshot / name
+        if target.is_file() and target.stat().st_size == expected:
+            downloaded_bytes += expected
+            if progress_cb and total_bytes > 0:
+                progress_cb(min(99, max(1, int((downloaded_bytes * 100) / total_bytes))))
+            continue
+        part = snapshot / f"{name}.part"
+        file_url = (
+            f"{MODELSCOPE_ENDPOINT}/models/{repo_id}/resolve/master/"
+            f"{urllib.parse.quote(name)}"
+        )
+        file_req = urllib.request.Request(file_url, headers={"User-Agent": "AutoClip/1.6.5"})
+        written = 0
+        try:
+            with urllib.request.urlopen(file_req, timeout=_MODELSCOPE_READ_TIMEOUT) as resp, part.open("wb") as out:
+                while True:
+                    chunk = resp.read(_MODELSCOPE_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    written += len(chunk)
+                    if progress_cb and total_bytes > 0:
+                        pct = min(99, max(1, int(((downloaded_bytes + written) * 100) / total_bytes)))
+                        progress_cb(pct)
+            if written != expected:
+                part.unlink(missing_ok=True)
+                raise ModelDownloadFailed("corrupt")
+            part.replace(target)
+            downloaded_bytes += written
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+
+    if not _snapshot_is_complete(snapshot):
+        raise ModelDownloadFailed("corrupt")
+    ref = model_cache_dir / "refs" / "main"
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    ref.write_text("modelscope", encoding="utf-8")
+    return str(snapshot)
 
 
 def _disable_xet() -> None:
@@ -412,6 +521,24 @@ def _delete_broken(snapshot: Path, items: List[_BrokenFile]) -> None:
             _unlink(blobs / f"{etag}.incomplete", name)
 
 
+_PROGRESS_POLL_SECONDS = 1.0
+
+
+def _downloaded_blob_bytes(cache_dir: Path) -> int:
+    blobs = cache_dir / "blobs"
+    total = 0
+    try:
+        for entry in blobs.iterdir():
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    return total
+
+
 def _fetch_snapshot(snapshot_download, args: dict, repo_id: str, endpoint: str) -> str:
     """One normal download, then at most one more after the bad files have been deleted."""
     snapshot = Path(snapshot_download(**args))
@@ -479,12 +606,19 @@ class WhisperModelManager:
         status = self._check_model_status(model_name)
         with self._lock:
             st = self._download_state.get(model_name, {})
+            progress = st.get("progress")
+        if status == ModelStatus.DOWNLOADING:
+            downloaded = _downloaded_blob_bytes(self._model_cache_dir(model_name))
+            if downloaded > 0:
+                expected = max(1, int(cfg.get("size_bytes") or (145 * 1024 * 1024)))
+                live_pct = min(99, max(1, int((downloaded * 100) / expected)))
+                progress = max(int(progress or 0), live_pct)
         return ModelInfo(
             name=model_name,
             size=cfg["size"], size_bytes=cfg["size_bytes"],
             description=cfg["description"], accuracy=cfg["accuracy"], speed=cfg["speed"],
             status=status, repo_id=cfg["repo_id"],
-            download_progress=st.get("progress"),
+            download_progress=progress,
             local_path=str(self._model_cache_dir(model_name)) if status == ModelStatus.DOWNLOADED else None,
             error_message=st.get("error"),
             error_code=st.get("error_code"),
@@ -572,15 +706,39 @@ class WhisperModelManager:
             plan = download_plan()
             failures = []
             for index, (source, endpoint) in enumerate(plan):
-                if endpoint != OFFICIAL_ENDPOINT:
+                if source != "modelscope" and endpoint != OFFICIAL_ENDPOINT:
                     _disable_xet()
+                # Bound socket read stalls inside huggingface_hub so a blocked CDN redirect fails over instead of hanging.
+                os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", str(int(_HF_STALL_TIMEOUT_SEC)))
+                os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
                 logger.info("开始下载 Whisper 模型 %s (%s, 源 %s)", model_name, repo_id, source)
-                try:
-                    args = dict(repo_id=repo_id, cache_dir=str(whisper_runtime.get_models_dir() / "hub"), endpoint=endpoint)
-                    # A bad snapshot file is deleted and fetched again with a normal download.
-                    # force_download only refreshes the blob and leaves a copy-layout file in place.
-                    _fetch_snapshot(snapshot_download, args, repo_id, endpoint)
-                except Exception as e:  # noqa: BLE001
+                args = dict(repo_id=repo_id, cache_dir=str(whisper_runtime.get_models_dir() / "hub"), endpoint=endpoint)
+                # A bad snapshot file is deleted and fetched again with a normal download.
+                # force_download only refreshes the blob and leaves a copy-layout file in place.
+                last_source_err = None
+                for attempt in range(2):
+                    try:
+                        if source == "modelscope":
+                            def _on_progress(pct: int) -> None:
+                                with self._lock:
+                                    cur = self._download_state.get(model_name)
+                                    if cur and cur.get("status") == "downloading":
+                                        cur["progress"] = max(int(cur.get("progress") or 0), pct)
+                            _download_from_modelscope(repo_id, self._model_cache_dir(model_name), progress_cb=_on_progress)
+                        else:
+                            _fetch_snapshot(snapshot_download, args, repo_id, endpoint)
+                        last_source_err = None
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        last_source_err = e
+                        if attempt == 0 and download_failure_code(e) == "network":
+                            logger.warning("Whisper 模型 %s 从 %s 网络中断（%s），2 秒后同源重试一次",
+                                           model_name, source, type(e).__name__)
+                            time.sleep(2.0)
+                            continue
+                        break
+                if last_source_err is not None:
+                    e = last_source_err
                     failures.append(f"{source}: {type(e).__name__}: {e}")
                     if index + 1 < len(plan):
                         logger.warning("Whisper 模型 %s 从 %s 下载失败（%s），改用 %s",
@@ -588,7 +746,7 @@ class WhisperModelManager:
                         continue
                     if len(failures) > 1:
                         raise RuntimeError("；".join(failures)) from e
-                    raise
+                    raise e
                 with self._lock:
                     self._download_state[model_name] = {
                         "status": "downloaded", "progress": 100, "error": None, "source": source,

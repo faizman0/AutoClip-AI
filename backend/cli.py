@@ -119,6 +119,59 @@ def cmd_produce(args: argparse.Namespace) -> int:
         mcp_telemetry.record('produce', 'cli', started, **outcome)
 
 
+def cmd_ingest(args: argparse.Namespace) -> int:
+    from backend.services import zero_key_pipeline
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = zero_key_pipeline.prepare_media(
+                args.source,
+                name=args.name,
+                srt_path=args.srt,
+                browser=args.browser,
+                transcribe=not args.no_transcribe,
+                extract_keyframes=args.keyframes,
+            )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (ValueError, FileNotFoundError) as error:
+        print(json.dumps({'ok': False, 'error_code': 'invalid_input', 'error': str(error)}, ensure_ascii=False))
+        return 2
+    except Exception as error:  # noqa: BLE001
+        print(json.dumps({'ok': False, 'error_code': 'failed', 'error': str(error)}, ensure_ascii=False))
+        return 1
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    from backend.services import zero_key_pipeline
+    try:
+        plan_path = Path(args.plan).expanduser().resolve()
+        if not plan_path.is_file():
+            raise FileNotFoundError(f"方案文件不存在: {plan_path}")
+        plan_data = json.loads(plan_path.read_text(encoding='utf-8'))
+        if args.platform:
+            plan_data['platforms'] = args.platform
+        if args.template is not None:
+            plan_data['template'] = args.template
+        if args.no_subtitles:
+            plan_data['subtitles'] = False
+        if args.brand_outro:
+            plan_data['brand_outro'] = True
+        with contextlib.redirect_stdout(sys.stderr):
+            result = zero_key_pipeline.render_from_plan(
+                args.project_id,
+                plan_data,
+                export_kits=not args.no_kits,
+            )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (ValueError, FileNotFoundError, json.JSONDecodeError) as error:
+        print(json.dumps({'ok': False, 'error_code': 'invalid_input', 'error': str(error)}, ensure_ascii=False))
+        return 2
+    except Exception as error:  # noqa: BLE001
+        print(json.dumps({'ok': False, 'error_code': 'failed', 'error': str(error)}, ensure_ascii=False))
+        return 1
+
+
 def cmd_outputs(args: argparse.Namespace) -> int:
     from backend.services import mcp_telemetry
     from backend.services import quick_output_runner as quick
@@ -158,7 +211,10 @@ def _cmd_run_body(args, outcome, configure_llm, prepare_project, run_pipeline, s
         info = configure_llm(_llm_override(args))
     except Exception as e:  # noqa: BLE001
         outcome.update(ok=False, error_code='invalid_input')
-        _err(str(e))
+        if args.json:
+            print(json.dumps({'ok': False, 'error_code': 'invalid_input', 'error': str(e)}, ensure_ascii=False))
+        else:
+            _err(str(e))
         return 2
 
     from backend.services.studio.readiness import TranscriptionNotReady
@@ -333,7 +389,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"{mark} {label:<8} {detail}")
 
     print(_dim(f"数据目录 {rep['data_dir']} · Python {rep['python']}"))
-    line(rep["ffmpeg"]["ok"], "ffmpeg", rep["ffmpeg"].get("path") or rep["ffmpeg"].get("error", ""))
+    ff_detail = rep["ffmpeg"].get("path") if rep["ffmpeg"]["ok"] else (rep["ffmpeg"].get("error") or rep["ffmpeg"].get("path") or "")
+    line(rep["ffmpeg"]["ok"], "ffmpeg", ff_detail)
     w = rep["whisper"]
     line(w["ok"], "whisper", ("faster-whisper 已安装" if w["ok"] else "未安装（无字幕的视频需要；桌面应用 设置 → 默认模型 → 语音转字幕 一键安装）"))
     llm = rep["llm"]
@@ -451,7 +508,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     if args.status:
         try:
-            st = up.wait_for_status(args.status, config=cfg, project_id=args.project_id,
+            st = up.wait_for_status(args.status, timeout_sec=args.timeout, config=cfg, project_id=args.project_id,
                                     on_update=None if args.json else _print_publish_status) if args.wait \
                 else up.get_status(args.status, config=cfg, project_id=args.project_id)
         except up.UploadPostError as e:
@@ -521,7 +578,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
         for r in results:
             if not r.get("ok"):
                 continue
-            st = up.wait_for_status(r["request_id"], timeout_sec=args.timeout, config=cfg, project_id=args.project_id)
+            try:
+                st = up.wait_for_status(r["request_id"], timeout_sec=args.timeout, config=cfg, project_id=args.project_id)
+            except up.UploadPostError as error:
+                # Submission already succeeded; keep the ID so its status can be checked again.
+                r.update(ok=False, error=str(error))
+                _err(f"{r['request_id']}: {error}")
+                continue
             r["status"] = st.get("status")
             r["results"] = st.get("results")
             r["ok"] = st.get("status") != "failed"
@@ -610,7 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument('--srt', help='本地 SRT 字幕文件')
     q.add_argument('--instruction', default='')
     q.add_argument('--portrait-style', choices=['auto', 'interview', 'podcast'], default='auto', help='竖版版式；画幅和文字语言仍按平台')
-    q.add_argument('--template', choices=['editorial', 'street', 'news', 'cinema', 'classic'], help='剪辑风格（mcp_v2_tools 开关控制，默认打开；AUTOCLIP_FLAGS=mcp_v2_tools=off 可关闭）：editorial 杂志风 / street 街头快剪 / news 新闻 / cinema 电影 / classic 经典。结果里的 template 是实际用的风格')
+    q.add_argument('--template', help='剪辑风格（动态支持内置与已安装模板，以及 classic 经典；可通过 list_styles 或 /api/v1/studio/templates 查询）')
     q.add_argument('--browser', choices=['chrome', 'edge', 'firefox', 'safari'])
     q.add_argument('--timeout', type=float, default=7200, help='等待秒数；超时不会取消项目')
     q.add_argument('--json', action='store_true', help='只在 stdout 输出 JSON 结果')
@@ -620,6 +683,25 @@ def build_parser() -> argparse.ArgumentParser:
     outputs.add_argument('project_id')
     outputs.add_argument('--export-kits', action='store_true', help='为已完成的版本写入发布包 ZIP')
     outputs.set_defaults(func=cmd_outputs)
+
+    ing = sub.add_parser("ingest", help="零 API Key 导入并本地转写视频，输出 project_id 与字幕供外部 Agent 分析")
+    ing.add_argument("source", help="本地视频路径或 HTTPS YouTube / B 站链接")
+    ing.add_argument("--name", help="项目名称")
+    ing.add_argument("--srt", help="已有字幕文件（跳过本地转写）")
+    ing.add_argument("--browser", choices=["chrome", "edge", "firefox", "safari"], help="下载链接时读取 Cookie 的浏览器")
+    ing.add_argument("--no-transcribe", action="store_true", help="跳过本地语音转写")
+    ing.add_argument("--keyframes", action="store_true", help="同时抽取低清关键帧供视觉分析")
+    ing.set_defaults(func=cmd_ingest)
+
+    rnd = sub.add_parser("render", help="零 API Key 按外部 JSON 切片方案渲染成片、封面与发布包")
+    rnd.add_argument("project_id", help="ingest 返回的 project_id")
+    rnd.add_argument("--plan", required=True, help="JSON 切片方案文件路径（含 clips 数组）")
+    rnd.add_argument("--platform", action="append", help="覆盖方案里的目标平台，可重复传入")
+    rnd.add_argument("--template", help="覆盖剪辑模板 ID（如 editorial、solo_magenta、depth_billboard）")
+    rnd.add_argument("--no-subtitles", action="store_true", help="不烧录字幕")
+    rnd.add_argument("--brand-outro", action="store_true", help="追加品牌片尾")
+    rnd.add_argument("--no-kits", action="store_true", help="不打包 ZIP 发布包")
+    rnd.set_defaults(func=cmd_render)
 
     r = sub.add_parser("run", help="处理一条视频，输出切片与合集")
     r.add_argument("video", help="视频文件路径")

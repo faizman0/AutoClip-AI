@@ -9,7 +9,7 @@ const { runInSandbox } = require('./vm-sandbox.cjs')
 const { loadTs } = require('./load-ts.cjs')
 
 const studio = path.resolve(__dirname, '../src/features/studio')
-const langs = ['zh', 'en', 'ja', 'ko', 'es', 'pt', 'ru', 'fr']
+const langs = ['zh', 'zh-TW', 'en', 'ja', 'ko', 'es', 'pt', 'ru', 'fr', 'id', 'tr', 'vi', 'de', 'it', 'pl', 'th', 'nl', 'uk', 'hi', 'ar']
 const catalogs = Object.fromEntries(langs.map(lang => [lang, require('../src/i18n/locales/' + lang + '.json')]))
 const recovery = loadTs(path.join(studio, 'browserCookieRecovery.ts'))
 
@@ -116,7 +116,7 @@ test('#481 import expands the browser picker and keeps the chosen browser on sub
         Dialog: ({ open, children }) => open ? h('div', { role: 'dialog' }, children) : null,
         StatusDot: () => null,
       },
-      './PlatformPicker': { default: () => null },
+      './LiveReplayPicker': { default: () => null }, './PlatformPicker': { default: () => null },
       './api': {
         studioApi: { inspectUrl: async () => ({ title: 't', duration: 60, preview_route: 'platform_subtitle', has_manual_subtitle: true }),
         readiness: async () => ready, readinessProbe: async () => ready, import: async body => { calls.push(body); return { project_id: 'p' } } },
@@ -129,7 +129,6 @@ test('#481 import expands the browser picker and keeps the chosen browser on sub
       '../../analytics/experience': { trackExperience() {} },
       './TemplatePicker': { default: () => null, templateImportFields: () => ({}) },
       './StyleProbeLine': { default: () => null },
-    './ReadinessLine': { default: 'readiness-line' },
       './editingStyleSession': { readStyle: () => ({ key: '', result: null }) },
       './types': { defaultImportOptions: { goal: 'auto', language: 'source', aspect: null, duration: null, instruction: '' } },
       './ImportPreferences': { default: () => null },
@@ -142,7 +141,7 @@ test('#481 import expands the browser picker and keeps the chosen browser on sub
       './transcriptionRecovery': { isRecoveryCode: () => false, probeConfig: () => ({}) },
       './useTranscriptionRecovery': { useTranscriptionRecovery: () => [{ phase: 'idle', percent: null }, { open() {}, close() {}, install: async () => {}, retry: async () => {} }] },
       './settingsReturn': { SETTINGS_SAVED_EVENT: 'autoclip:model-settings-saved' },
-      '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null },
+      '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null }, '../settings/OutputBrandingSetting': { OutputBrandingSwitch: () => null },
       './UrlPreview': { default: 'url-preview', shouldSuggestFirstWindow: () => false },
     './studio.css': {}, './quick-output.css': {},
     }
@@ -194,7 +193,7 @@ test('#481 a normal import keeps the browser picker inside the closed preference
         Dialog: ({ open, children }) => open ? h('div', { role: 'dialog' }, children) : null,
         StatusDot: () => null,
       },
-      './PlatformPicker': { default: () => null },
+      './LiveReplayPicker': { default: () => null }, './PlatformPicker': { default: () => null },
       './api': { studioApi: { inspectUrl: async () => ({ title: 't', duration: 60, preview_route: 'platform_subtitle', has_manual_subtitle: true, has_audio: true }), readiness: async () => ready, readinessProbe: async () => ready, import: async () => ({ project_id: 'p' }) }, errorText: String, errorCode: () => undefined },
       '../../analytics/studio': { trackQuickOutputPlatforms() {}, trackAsrReadiness() {}, trackOneClickStarted() {}, trackImportPreviewShown() {}, trackOneClickUndone() {}, trackAutoChoiceOverridden() {} },
       '../../analytics/workflow': { telemetryId: () => 't-cookie' },
@@ -202,7 +201,6 @@ test('#481 a normal import keeps the browser picker inside the closed preference
       '../../analytics/experience': { trackExperience() {} },
       './TemplatePicker': { default: () => null, templateImportFields: () => ({}) },
       './StyleProbeLine': { default: () => null },
-    './ReadinessLine': { default: 'readiness-line' },
       './editingStyleSession': { readStyle: () => ({ key: '', result: null }) },
       './types': { defaultImportOptions: { goal: 'auto', language: 'source', aspect: null, duration: null, instruction: '' } },
       './ImportPreferences': { default: () => null },
@@ -215,7 +213,7 @@ test('#481 a normal import keeps the browser picker inside the closed preference
       './transcriptionRecovery': { isRecoveryCode: () => false, probeConfig: () => ({}) },
       './useTranscriptionRecovery': { useTranscriptionRecovery: () => [{ phase: 'idle', percent: null }, { open() {}, close() {}, install: async () => {}, retry: async () => {} }] },
       './settingsReturn': { SETTINGS_SAVED_EVENT: 'autoclip:model-settings-saved' },
-      '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null },
+      '../settings/OutputCaptionsSetting': { OutputCaptionsSwitch: () => null }, '../settings/OutputBrandingSetting': { OutputBrandingSwitch: () => null },
       './UrlPreview': { default: 'url-preview', shouldSuggestFirstWindow: () => false },
     './studio.css': {}, './quick-output.css': {},
     }

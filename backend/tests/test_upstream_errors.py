@@ -344,7 +344,7 @@ def test_hint_keys_match_existing_model_call_messages():
 
 @pytest.mark.stdlib_only
 def test_hint_keys_exist_in_all_locales():
-    langs = ("zh", "en", "ja", "ko", "es", "pt", "ru", "fr")
+    langs = ("zh", "zh-TW", "en", "ja", "ko", "es", "pt", "ru", "fr", "id", "tr", "vi", "de", "it", "pl", "th", "nl", "uk", "hi", "ar")
     catalogs = {lang: json.loads((LOCALES / f"{lang}.json").read_text(encoding="utf-8")) for lang in langs}
     for hint in HINT_KEYS.values():
         for lang, catalog in catalogs.items():
@@ -366,6 +366,9 @@ def test_frontend_contract_lists_stay_aligned():
     from backend.core import llm_telemetry as telemetry
     assert set(const_list("TELEMETRY_PROVIDERS")) == telemetry.TELEMETRY_PROVIDERS
     assert set(const_list("FAILURE_STAGES")) == telemetry.FAILURE_STAGES
+    assert set(const_list("LLM_REQUEST_STAGES")) == telemetry.LLM_REQUEST_STAGES
+    from backend.core import event_catalog
+    assert set(event_catalog.load_catalog()["enums"]["llm_request_stage"]) == telemetry.LLM_REQUEST_STAGES
     assert set(const_list("RUN_LEVEL_FIELDS")) == telemetry.RUN_LEVEL_FIELDS
     assert set(const_list("LLM_REQUEST_FIELDS")) == telemetry.LLM_REQUEST_FIELDS
     messages = json.loads((Path(__file__).resolve().parents[1] / "core" / "failure_messages.json").read_text(encoding="utf-8"))

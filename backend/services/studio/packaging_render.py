@@ -176,7 +176,7 @@ def _nameplate(scene: _Scene, at: float, name: str, role: str, y: int) -> None:
         scene.add(5, at, end, 'PlateRole', slide(y + 66, 80) + _esc(role), carry=False)
 
 
-def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing: dict | None = None, *, titles_only: bool = False) -> str:
+def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing: dict | None = None, *, titles_only: bool = False, layout: str | None = None) -> str:
     """ASS document for scene `index`; times are relative to that scene's start.
 
     Every caption screen is at most two lines (see caption_layout). Styles only change looks and
@@ -219,8 +219,15 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
         if interview:
             caption_style = 'CaptionBox' if style == 'boxed' else 'Caption'
             size = 58 if style == 'boxed' else 62
+            full_bleed = layout == 'crop'
             # Burned captions sit at the bottom of the picture: put ours under the window instead.
-            anchor, y = ('\\an8', WIN_Y + WIN_H + 30) if packaging.burned_captions else ('\\an2', WIN_Y + WIN_H - 22)
+            # On full-bleed 9:16 crop clips, keep captions inside the portrait safe area (y <= 1560).
+            if full_bleed:
+                anchor, y = ('\\an2', 1420)
+                orig_y = 1440
+            else:
+                anchor, y = ('\\an8', WIN_Y + WIN_H + 30) if packaging.burned_captions else ('\\an2', WIN_Y + WIN_H - 22)
+                orig_y = WIN_Y + WIN_H + 34
             for s, e, text, original in timed_screens(spoken, start, end, _limit(size), original_line, _limit(36)):
                 body = _esc_lines(text)
                 if style == 'spotlight':
@@ -230,14 +237,14 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
                     motion = f'\\pos(540,{y})\\fad(60,60)' if style == 'classic' else f'\\pos(540,{y})\\fad(90,90)'
                 add_caption(2, s, e, caption_style, f'{{{anchor}{motion}}}{body}')
                 if original:
-                    add_caption(1, s, e, 'Original', f'{{\\an8\\pos(540,{WIN_Y + WIN_H + 34})\\fad(60,60)}}{_esc_lines(original)}')
+                    add_caption(1, s, e, 'Original', f'{{\\an8\\pos(540,{orig_y})\\fad(60,60)}}{_esc_lines(original)}')
             continue
         highlights = {h.text.lower() for h in packaging.highlights if cue.start <= h.at < cue.end}
-        if style == 'boxed' or packaging.audience_language == 'zh':
+        if style == 'boxed' or packaging.audience_language in ('zh', 'ja'):
             caption_style, size = {'boxed': ('CaptionBox', 58), 'cinematic': ('Cine', 64)}.get(style, ('Words', 82))
             for s, e, text, _ in timed_screens(spoken, start, end, _limit(size) / 0.95):
                 body = _esc_lines(text)
-                if packaging.audience_language == 'zh':
+                if packaging.audience_language in ('zh', 'ja'):
                     body = _emphasize(body, list(highlights), accent)
                 for word in highlights:
                     body = re.sub(rf'(?i)\b({re.escape(_esc(word))})\b', lambda m: f'{{\\c{accent}}}{m.group(1)}{{\\c{WHITE}}}', body, count=1)
@@ -269,15 +276,19 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
 
     # Both preserved source captions and our two-line captions use the lower
     # picture. Keep decorations below the caption/original lanes in every
-    # interview; a missed burned-caption detection must not cause an overlap.
-    plate_y = WIN_Y + WIN_H + 370 if interview else 1180
+    # interview window; on full-bleed 9:16 crop clips, keep nameplate/tags inside
+    # the safe zone above the bottom platform UI dead-zone.
+    full_bleed_interview = interview and layout == 'crop'
+    # Keep nameplate and accent TagPill well above the 2-line CaptionBox (bottom-aligned at y=1420,
+    # reaching up to ~y=1265 on portrait 1080x1920) so opening badges never collide with subtitles.
+    plate_y = 1040 if (not interview or full_bleed_interview) else WIN_Y + WIN_H + 370
     for speaker in packaging.speakers:
         at = to_output(speaker.at, rows)
         if at is not None:
             _nameplate(out, at, speaker.name, speaker.role, plate_y)
 
     if interview and packaging.tags_enabled and style != 'spotlight':
-        tag_y = WIN_Y + WIN_H + 260
+        tag_y = 1150 if full_bleed_interview else WIN_Y + WIN_H + 260
         for tag in packaging.tags:
             at = to_output(tag.at, rows)
             if at is None:
@@ -290,12 +301,12 @@ def scene_ass(packaging: Packaging, scenes: list[Scene], index: int, word_timing
     return _header(look) + '\n'.join(out.lines) + '\n'
 
 
-STREET_WINDOW = (1080, 1290)
+STREET_WINDOW = (1080, 1920)
 PORTRAIT_FRAME = (1080, 1920)
 
 
 def _recast_crop(crop_x: float, source_w: int, source_h: int) -> float:
-    """Same speaker centre, expressed for the 1080×1290 street window instead of 9:16."""
+    """Same speaker centre, expressed for STREET_WINDOW (full 9:16 since #751)."""
     from backend.services.studio.framing import crop_x_for_center, window_fraction
     if source_w < 2 or source_h < 2:
         return crop_x
@@ -362,11 +373,11 @@ def _punch_chain(scale: float, spans: list[tuple[float, float]], face_y: float, 
 
 
 def street_picture(draft: Draft, scene: Scene, source_w: int, source_h: int, index: int | None = None) -> tuple[str, str]:
-    """Cover-crop the tracked speaker into the top 1080×1290 window and leave black below.
+    """Cover-crop the tracked speaker across the full 1080×1920 frame without black lower padding.
 
-    The draft keeps the 9:16 crop_x so a classic fallback still frames the same face.
-    Only this picture retargets that centre onto the shorter window the preview uses.
-    With the scene ``index``, the window takes the template's step punch-ins (``street_punches``).
+    Issue #751: padding the bottom third with solid black made Douyin/vertical clips look broken.
+    The street overlay now uses a translucent bottom gradient scrim for caption contrast while
+    preserving full-bleed 9:16 footage and the template's 1.00 <-> 1.22 step punch-ins.
     """
     fallback = scene.crop_x if scene.crop_x is not None else draft.crop_x
     points = []
@@ -378,7 +389,6 @@ def street_picture(draft: Draft, scene: Scene, source_w: int, source_h: int, ind
     })
     graph, label = picture_only(draft, recast, *STREET_WINDOW)
     if graph.endswith('[base]'):
-        window = 'win'
         if index is not None:
             scale, spans = street_punches(draft, index)
             if spans:
@@ -389,9 +399,8 @@ def street_picture(draft: Draft, scene: Scene, source_w: int, source_h: int, ind
                 except Exception:
                     pass
                 graph = graph[:-6] + '[win];' + _punch_chain(scale, spans, face_y, *STREET_WINDOW)
-                window = 'punched'
-                return graph + f';[{window}]pad=1080:1920:0:0:black,setsar=1[base]', 'base'
-        graph = graph[:-6] + '[win];[win]pad=1080:1920:0:0:black,setsar=1[base]'
+                return graph + ';[punched]setsar=1[base]', 'base'
+        graph = graph[:-6] + '[win];[win]setsar=1[base]'
         return graph, 'base'
     return graph, label
 
@@ -419,7 +428,7 @@ def scene_video_graph(draft: Draft, scene: Scene, index: int, ass_path: Path, w:
     rows = timeline(draft.scenes)
     total = rows[-1][2] + scene_duration(draft.scenes[-1])
     offset, length = rows[index][2], scene_duration(scene)
-    ass = f"ass='{_escape_filter_path(ass_path)}':fontsdir='{_escape_filter_path(FONT_DIR)}'"
+    ass = f"ass={_escape_filter_path(ass_path)}:fontsdir={_escape_filter_path(FONT_DIR)}"
     look = colours(draft.packaging.palette if draft.packaging else None)
     BG, ACCENT_HEX = look['bg'], look['accent_hex']  # noqa: N806
     if draft.layout == 'window':

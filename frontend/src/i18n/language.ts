@@ -1,4 +1,7 @@
-export const supportedLanguages = ['zh', 'en', 'ja', 'ko', 'es', 'pt', 'ru', 'fr'] as const
+export const supportedLanguages = [
+  'zh', 'zh-TW', 'en', 'ja', 'ko', 'es', 'pt', 'ru', 'fr', 'id', 'tr', 'vi', 'de',
+  'it', 'pl', 'th', 'nl', 'uk', 'hi', 'ar',
+] as const
 export type Language = typeof supportedLanguages[number]
 export type LanguagePreference = Language | 'system'
 export const LANGUAGE_STORAGE_KEY = 'autoclip.language'
@@ -6,7 +9,12 @@ export const LANGUAGE_STORAGE_KEY = 'autoclip.language'
 export function resolveLanguage(preference: string | null, browserLanguages: readonly string[] = []): Language {
   if (supportedLanguages.includes(preference as Language)) return preference as Language
   for (const tag of browserLanguages) {
-    const base = tag.toLowerCase().replace('_', '-').split('-')[0]
+    const normalized = tag.toLowerCase().replace(/_/g, '-')
+    if (normalized === 'zh-tw' || normalized === 'zh-hk' || normalized === 'zh-mo' || normalized.startsWith('zh-hant')) {
+      return 'zh-TW'
+    }
+    const base = normalized.split('-')[0]
+    if (base === 'in') return 'id'
     if (supportedLanguages.includes(base as Language)) return base as Language
   }
   return 'en'

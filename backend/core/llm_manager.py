@@ -150,6 +150,9 @@ class LLMManager:
             "infistar_api_key": "",
             "api88_api_key": "",
             "apimart_api_key": "",
+            "cometapi_api_key": "",
+            "novita_api_key": "",
+            "poyo_api_key": "",
             "seed_api_key": "",
             "model_name": "qwen-plus",
             "chunk_size": 5000,
@@ -178,6 +181,9 @@ class LLMManager:
                             "infistar_api_key": api_keys.get("infistar", ""),
                             "api88_api_key": api_keys.get("api88", ""),
                             "apimart_api_key": api_keys.get("apimart", ""),
+                            "cometapi_api_key": api_keys.get("cometapi", ""),
+                            "novita_api_key": api_keys.get("novita", ""),
+                            "poyo_api_key": api_keys.get("poyo", ""),
                             "seed_api_key": api_keys.get("seed", ""),
                             "model_name": api.get("api_model", "qwen-plus")
                         })
@@ -204,10 +210,17 @@ class LLMManager:
             except Exception as e:
                 logger.warning(f"加载设置文件失败: {sanitize_exception_text(e)}")
         
+        # The settings editor can migrate inactive, explicitly saved accounts. Do not
+        # turn keys supplied only by the process environment into persisted accounts.
+        self.stored_legacy_providers = tuple(
+            field.removesuffix("_api_key") for field in self._ENV_KEY_FALLBACKS
+            if isinstance(default_settings.get(field), str) and default_settings[field].strip()
+        )
         self._apply_env_fallbacks(default_settings)
         self._apply_local_preset(default_settings)
         self._apply_cloud_preset(default_settings)
         route_identity: Dict[str, Any] = {}
+        custom_request_options = {}
         from backend.services import ai_model_settings as ai
         try:
             configured = ai.load()
@@ -218,18 +231,29 @@ class LLMManager:
             connection = ai.connection_for(configured, binding)
             endpoint = ai.chat_endpoint(connection, binding.model)
             from backend.services.studio.failure_identity import connection_identity
+            from backend.core.custom_request_options import request_options
             route_identity = connection_identity(connection, binding.model)
+            custom_request_options = request_options(endpoint)
             source = getattr(binding, 'model_source', None) or getattr(binding, 'source', None)
             if source not in ('preset', 'user'):
                 source = 'user'
-            default_settings.update(llm_provider='openai', cloud_preset=None, llm_provider_preset=None,
-                                    openai_api_key=endpoint['api_key'], openai_base_url=endpoint['base_url'],
-                                    model_name=binding.model, connection_provider=connection.provider,
-                                    connection_name=connection.name, model_source=source,
-                                    chunk_size=configured.chunk_size,
-                                    min_score_threshold=configured.min_score_threshold,
-                                    max_clips_per_collection=configured.max_clips_per_collection)
+            default_settings.update(
+                llm_provider='chatgpt_subscription' if connection.provider == 'chatgpt_subscription' else 'openai',
+                cloud_preset=None,
+                llm_provider_preset=None,
+                openai_api_key=endpoint['api_key'],
+                openai_base_url=endpoint['base_url'],
+                siwc_connection_id=connection.id if connection.provider == 'chatgpt_subscription' else '',
+                model_name=binding.model,
+                connection_provider=connection.provider,
+                connection_name=connection.name,
+                model_source=source,
+                chunk_size=configured.chunk_size,
+                min_score_threshold=configured.min_score_threshold,
+                max_clips_per_collection=configured.max_clips_per_collection,
+            )
         self._route_identity = route_identity  # kept off settings: settings.json is saved verbatim
+        self._custom_request_options = custom_request_options  # header secrets must stay out of legacy settings
         # Failed loads must remain retryable; never mark a broken assignment as loaded.
         self._settings_mtime = self._current_settings_mtime()
         self._settings_hash = self._current_settings_hash()
@@ -287,6 +311,9 @@ class LLMManager:
         "infistar_api_key": ("API_INFISTAR_API_KEY", "INFISTAR_API_KEY"),
         "api88_api_key": ("API_API88_API_KEY", "API88_API_KEY"),
         "apimart_api_key": ("API_APIMART_API_KEY", "APIMART_API_KEY"),
+        "cometapi_api_key": ("API_COMETAPI_API_KEY", "COMETAPI_API_KEY"),
+        "novita_api_key": ("API_NOVITA_API_KEY", "NOVITA_API_KEY"),
+        "poyo_api_key": ("API_POYO_API_KEY", "POYO_API_KEY"),
         "seed_api_key": ("API_SEED_API_KEY", "ARK_API_KEY", "VOLCENGINE_API_KEY", "DOUBAO_API_KEY"),
     }
 
@@ -348,9 +375,17 @@ class LLMManager:
             else:
                 api_key = self._get_api_key_for_provider(provider_type)
             provider_kwargs = self._get_provider_kwargs(provider_type)
+            from backend.core.gemini_transport import is_official_gemini
+            if is_official_gemini(self.settings.get('connection_provider'), provider_kwargs.get('base_url', '')):
+                provider_type = ProviderType.GEMINI
 
-            # 自建 OpenAI 兼容服务（Ollama / vLLM 等）常常不需要 key，有 base_url 就够
-            if api_key or (provider_type == ProviderType.OPENAI and provider_kwargs.get("base_url")):
+            # 自建 OpenAI 兼容服务（Ollama / vLLM 等）常常不需要 key，有 base_url 就够；
+            # ChatGPT 订阅（SIWC）走 OS 钥匙串 OAuth Token，也不需要 api_key。
+            if (
+                api_key
+                or provider_type == ProviderType.CHATGPT_SUBSCRIPTION
+                or (provider_type == ProviderType.OPENAI and provider_kwargs.get("base_url"))
+            ):
                 self.current_provider = LLMProviderFactory.create_provider(
                     provider_type, api_key or "", model_name, **provider_kwargs
                 )
@@ -367,10 +402,19 @@ class LLMManager:
 
     def _get_provider_kwargs(self, provider_type: ProviderType) -> Dict[str, Any]:
         """提供商构造参数：OpenAI 兼容接口的 base_url；通义千问国际站也复用同一个字段（走兼容模式）"""
+        if provider_type == ProviderType.CHATGPT_SUBSCRIPTION:
+            base_url = (self.settings.get("openai_base_url") or "").strip()
+            connection_id = (self.settings.get("siwc_connection_id") or "chatgpt_subscription").strip()
+            return {
+                "connection_id": connection_id,
+                **({"base_url": base_url} if base_url else {}),
+            }
         if provider_type == ProviderType.OPENAI:
             base_url = (self.settings.get("openai_base_url") or "").strip()
-            if base_url:
-                return {"base_url": base_url}
+            from backend.core.custom_request_options import request_options
+            options = request_options(getattr(self, '_custom_request_options', None) or {})
+            if base_url or options:
+                return {**({'base_url': base_url} if base_url else {}), **options}
         if provider_type == ProviderType.DASHSCOPE:
             base_url = (self.settings.get("dashscope_base_url") or "").strip()
             if base_url:
@@ -421,7 +465,8 @@ class LLMManager:
             return None
         if not model:
             return None
-        return {"base_url": base, "api_key": key or "", "model": model}
+        return {"base_url": base, "api_key": key or "", "model": model,
+                "provider": s.get('connection_provider') or provider}
     
     def _get_api_key_for_provider(self, provider_type: ProviderType) -> Optional[str]:
         """获取指定提供商的API密钥"""
@@ -491,6 +536,8 @@ class LLMManager:
             or ""
         )
         key = str(getattr(provider, "api_key", "") or "")
+        if getattr(provider, "kwargs", {}).get("http_headers"):
+            key = str(getattr(provider, "_configured_api_key", key) or "")
         catalog = analysis_catalog(
             identity=route.identity if isinstance(route.identity, dict) else {},
             base_url=base,
@@ -542,10 +589,12 @@ class LLMManager:
         if not consume_chunk_call():
             raise error
         catalog, base, key = self._analysis_endpoint(route)
+        headers = getattr(route.provider, 'kwargs', {}).get('http_headers')
+        auth_options = {'extra_headers': headers} if headers else {}
         failed = sent or asked
         alt = resolve_available_analysis_model(
             base_url=base, api_key=key, provider=catalog,
-            failed_model=failed, exclude=(asked, sent),
+            failed_model=failed, exclude=(asked, sent), **auth_options,
         )
         if not alt or alt == failed:
             raise error
@@ -555,7 +604,7 @@ class LLMManager:
         except Exception:
             raise
         else:
-            remember_model(catalog, base, key, asked, alt, purpose="analysis")
+            remember_model(catalog, base, key, asked, alt, purpose="analysis", **auth_options)
             return response, chosen
         finally:
             llm_telemetry.reset_retry_count(token)
@@ -584,7 +633,10 @@ class LLMManager:
         saved = str(info.get("model") or getattr(provider, "model_name", "") or "").strip()
         asked = str(override).strip() if isinstance(override, str) and str(override).strip() else saved
         catalog, base, key = self._analysis_endpoint(route)
-        cached = remembered_model(catalog, base, key, asked) if asked else None
+        headers = getattr(provider, 'kwargs', {}).get('http_headers')
+        auth_options = {'extra_headers': headers} if headers else {}
+        allow_substitute = route.settings.get("model_source") != "user"
+        cached = remembered_model(catalog, base, key, asked, purpose="analysis", **auth_options) if asked and allow_substitute else None
         if cached:
             override = cached
         sent = cached or asked
@@ -592,6 +644,8 @@ class LLMManager:
             try:
                 response, chosen = self._invoke_text(route, prompt, input_data, override, kwargs)
             except Exception as error:
+                if not allow_substitute:
+                    raise
                 response, chosen = self._retry_missing_text_model(
                     error, route, prompt, input_data, kwargs, asked=asked, sent=sent,
                 )
@@ -790,6 +844,7 @@ class LLMManager:
         display_names = {
             ProviderType.DASHSCOPE: "阿里通义千问",
             ProviderType.OPENAI: "OpenAI / 兼容接口",
+            ProviderType.CHATGPT_SUBSCRIPTION: "ChatGPT 订阅",
             ProviderType.GEMINI: "Google Gemini",
             ProviderType.SILICONFLOW: "硅基流动"
         }
