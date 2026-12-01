@@ -255,6 +255,7 @@ async def import_visual(
     html_template: Optional[str] = Form(None),
     recommended_template: Optional[str] = Form(None),
     brand_outro_enabled: bool = Form(True),
+    brand_label: str = Form('', max_length=40),
     subtitle: Optional[UploadFile] = File(None),
     name: str = Form('智能剪辑', max_length=200),
     url: Optional[str] = Form(None),
@@ -383,7 +384,7 @@ async def import_visual(
             goal=goal, replay_source='twitch_archive' if twitch_video_id else replay_source, language=language, aspect=aspect, duration=duration, instruction=instruction,
             platforms=platforms, auto_start=auto_start, portrait_style=portrait_style, html_template=html_template,
             recommended_template=recommended_template,
-            branding={'outro_enabled': brand_outro_enabled},
+            branding={'outro_enabled': brand_outro_enabled, 'brand_label': brand_label.strip()},
             source_window=source_window,
         )
         from backend.services.studio.models import import_project_data

@@ -1818,7 +1818,7 @@ def _initial_derive(project_id, plan, video, generation, platforms, branding, sk
             value, trimmed = _fit_platform_limit(project_id, {**base, 'id': uuid.uuid4().hex, 'revision': 1}, strategy)
             now = source_id in automatic[strategy_id]
             use_html = bool(chosen) and now and strategy.aspect == 'portrait' and source_id in html_ids
-            rank_fallback = bool(chosen) and now and strategy.aspect == 'portrait' and source_id not in html_ids
+            rank_fallback = False
             framed = None  # on-demand versions are framed and packaged when the user asks (produce_variant)
             if now:
                 with llm_usage.timed('framing'):

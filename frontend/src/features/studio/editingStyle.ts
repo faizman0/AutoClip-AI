@@ -1,4 +1,4 @@
-export const HTML_TEMPLATE_CHOICES = ['editorial', 'street', 'news', 'cinema', 'classic'] as const
+export const HTML_TEMPLATE_CHOICES = ['editorial', 'street', 'news', 'cinema', 'viral_editorial', 'classic'] as const
 export type BuiltinTemplateChoice = (typeof HTML_TEMPLATE_CHOICES)[number]
 export type HtmlTemplateChoice = string
 export type EditingStyle = HtmlTemplateChoice

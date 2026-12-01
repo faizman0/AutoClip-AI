@@ -1,7 +1,7 @@
 """Which clips use an HTML template.
 
-Only the three highest-scored clips are eligible. Intel (x86_64) Macs stay on
-classic: that path is unverified until a real Intel Mac runs the overlay.
+Every generated clip uses the template selected at import. Intel (x86_64) Macs
+stay on classic: that path is unverified until a real Intel Mac runs the overlay.
 The downgrade reason is ``intel_mac_unverified``.
 """
 from __future__ import annotations
@@ -14,7 +14,6 @@ from backend.services.studio.features import flag_enabled, resolve_features
 from backend.services.studio.templates import registry as template_registry
 from backend.services.studio.templates.spec import HTML_TEMPLATE_IDS, STYLE_IDS
 
-HTML_CLIP_LIMIT = 3
 HTML_TEMPLATES = HTML_TEMPLATE_IDS
 _INTEL = {'x86_64', 'amd64', 'i386'}
 
@@ -114,11 +113,12 @@ def _score(draft: dict) -> float:
         return 0.0
 
 
-def html_candidate_ids(drafts, limit: int = HTML_CLIP_LIMIT) -> set[str]:
-    """Ids of the highest-scored clips. Unscored clips are not eligible."""
-    scored = [draft for draft in drafts if isinstance(draft, dict) and '_auto_score' in draft and draft.get('id')]
-    ordered = sorted(scored, key=_score, reverse=True)
-    return {draft['id'] for draft in ordered[: max(0, limit)]}
+def html_candidate_ids(drafts) -> set[str]:
+    """All identified clips can use project-selected HTML template."""
+    return {
+        draft['id'] for draft in drafts
+        if isinstance(draft, dict) and draft.get('id')
+    }
 
 
 def blocking_reason(features: dict | None, *, system: str | None = None, machine: str | None = None, runtime_ready: bool | None = None) -> str | None:

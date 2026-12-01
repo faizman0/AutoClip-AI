@@ -16,7 +16,7 @@ from backend.core.failure_codes import UserFacingError
 
 # Built-in shipping HTML template IDs. Dynamic / user-installed templates are
 # discovered by ``registry.py`` and are not restricted to this tuple.
-BUILTIN_TEMPLATE_IDS = ('editorial', 'street', 'news', 'cinema')
+BUILTIN_TEMPLATE_IDS = ('editorial', 'street', 'news', 'cinema', 'viral_editorial')
 HTML_TEMPLATE_IDS = BUILTIN_TEMPLATE_IDS
 STYLE_IDS = (*HTML_TEMPLATE_IDS, 'classic')
 SAFE_AREAS = ('xiaohongshu', 'douyin', 'tiktok', 'instagram_reels', 'youtube_shorts')

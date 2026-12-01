@@ -290,6 +290,7 @@ class BrandingOptions(BaseModel):
     model_config = ConfigDict(extra='forbid')
     outro_enabled: bool = True
     outro_version: str = 'v1'
+    brand_label: str = Field(default='', max_length=40)
 
 
 class PostCopy(BaseModel):
