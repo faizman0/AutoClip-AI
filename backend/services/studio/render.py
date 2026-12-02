@@ -301,7 +301,7 @@ def _encode_draft(
                 overlay_packaging = {
                     'captions_enabled': draft.subtitles, 'audience_language': draft.language,
                     'cues': draft_lines(entries, [scene.model_dump() for scene in draft.scenes]),
-                    'brand_label': draft.branding.brand_label,
+                    'brand_label': getattr(draft.branding, 'brand_label', '') if hasattr(draft, 'branding') and draft.branding else '',
                 }
             effective_cp_overrides = draft.creator_pack
             if overlay_spec and overlay_spec.base.creator_pack is not None:

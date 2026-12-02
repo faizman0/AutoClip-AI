@@ -1665,6 +1665,9 @@ def build_fill(packaging, duration: float, fps: int = 30, safe_area: str = 'xiao
             )
             creator_pack_payload = plan.to_overlay_dict()
     brand_label = str(_get(packaging, 'brand_label', '') or '').strip()
+    # Viral editorial card: use title lines if available, else fallback to hook
+    viral_title_lines = lines[:2] if lines else []
+    viral_accent = accent
     return {
         'fps': fps,
         'T': duration,
@@ -1673,6 +1676,8 @@ def build_fill(packaging, duration: float, fps: int = 30, safe_area: str = 'xiao
         'hook_lines': hook_lines,
         'hook_trk': credit,
         'title_lines': lines[:2],
+        'viral_title_lines': viral_title_lines,
+        'viral_accent': viral_accent,
         'topic': _short_topic(lines, people),
         'words': words,
         'moments': moments,

@@ -18,10 +18,12 @@ def _drafts(scores):
     return [{'id': f'c{index}', '_auto_score': score} for index, score in enumerate(scores)]
 
 
-def test_only_the_top_three_scored_clips_are_eligible():
+def test_all_variants_use_selected_template_not_top_three_fallback():
+    # HTML_CLIP_LIMIT removed: all clips with id eligible for HTML when pkg_templates_v1 enabled
     ids = html_candidate_ids(_drafts([1, 9, 3, 8, 2]))
-    assert ids == {'c1', 'c2', 'c3'}
-    assert html_candidate_ids([{'id': 'plain'}]) == set()
+    assert ids == {'c0', 'c1', 'c2', 'c3', 'c4'}
+    # Even unscored clips are eligible
+    assert html_candidate_ids([{'id': 'plain'}]) == {'plain'}
     assert selected_template({'html_template': 'street', 'features': {'pkg_templates_v1': True}}) == 'street'
     assert selected_template({'html_template': 'editorial', 'features': {'pkg_templates_v1': False}}) is None
     assert selected_template({'html_template': 'classic', 'features': {'pkg_templates_v1': True}}) is None
