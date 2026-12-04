@@ -62,14 +62,9 @@
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -356,6 +351,15 @@ docker compose up -d --build
     </td>
     <td>
       ขอขอบคุณ <strong>APIMart</strong> ที่สนับสนุน AutoClip! <strong>APIMart</strong> คือแพลตฟอร์ม API ราคาประหยัดสำหรับการสร้างภาพและวิดีโอด้วย AI — GPT-Image-2 เริ่มต้นที่ <strong>$0.006/ภาพ</strong> (ได้มากกว่า <strong>160+</strong> ภาพต่อดอลลาร์) ใช้ Async API เดียวครอบคลุมทั้งภาพและวิดีโอ: ส่งงาน รับ ID แล้วดึงผลลัพธ์ผ่าน polling หรือ callback ประมวลผลภาพนับหมื่นได้พร้อมกันโดยไม่หมดเวลา และสลับโมเดลได้โดยไม่ต้องแก้โค้ด จ่ายตามจริง ไม่มีค่าบริการรายเดือน — <a href="https://go.apimart.ai/tw-autoclip">สมัครใช้งานที่นี่</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      ขอขอบคุณ <strong>SSY Cloud (胜算云)</strong> ที่สนับสนุน AutoClip! <strong>SSY Cloud</strong> คือเกตเวย์รวมโมเดล AI ที่รองรับ OpenAI — ใช้ API Key เดียวเรียกใช้งานโมเดลภาษา วิชัน ภาพ และวิดีโอชั้นนำได้ครบ พร้อมตั้งค่า Endpoint ล่วงหน้าใน AutoClip สมัครผ่าน<a href="https://www.shengsuanyun.com/?from=AutoClip">ลิงก์เฉพาะของ AutoClip</a> เพื่อรับ<strong>เครดิตฟรี ¥5</strong>
     </td>
   </tr>
 </table>

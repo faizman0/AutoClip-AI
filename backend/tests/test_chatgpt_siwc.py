@@ -475,3 +475,291 @@ def test_start_sign_in_endpoint_respects_kill_switch_flag(monkeypatch):
         settings_api.start_chatgpt_subscription_sign_in()
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["code"] == "disabled"
+
+
+def test_windows_siwc_large_record_uses_dpapi_not_2560_byte_credwrite(tmp_path, monkeypatch):
+    """Regression for #760: Windows CredWrite caps generic credentials at 2560 UTF-16LE bytes."""
+    from types import SimpleNamespace
+    from backend.services.obs import settings as obs_settings
+
+    monkeypatch.setenv("AUTOCLIP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AUTOCLIP_APP_DIR", str(tmp_path))
+    monkeypatch.setattr(chatgpt_siwc, "_test_store_override", None)
+    monkeypatch.setattr(chatgpt_siwc.sys, "platform", "win32")
+
+    class _CappedWinVaultKeyring(_MemoryKeyring):
+        def set_password(self, service: str, account: str, value: str):
+            # WinVaultKeyring encodes password as UTF-16LE and Win32 CredWrite enforces 2560 bytes.
+            if len(value.encode("utf-16-le")) > 2560:
+                raise RuntimeError("(1783, 'CredWrite', 'The stub received bad data')")
+            super().set_password(service, account, value)
+
+    capped_vault = _CappedWinVaultKeyring()
+    monkeypatch.setattr(obs_settings, "keychain", lambda: capped_vault)
+    monkeypatch.setattr(chatgpt_siwc.ctypes, "windll", SimpleNamespace(crypt32=object()), raising=False)
+    monkeypatch.setattr(chatgpt_siwc._WindowsDpapiStore, "_protect", lambda self, data: b"DPAPI:" + data)
+    monkeypatch.setattr(
+        chatgpt_siwc._WindowsDpapiStore,
+        "_unprotect",
+        lambda self, data: data[len(b"DPAPI:") :] if data.startswith(b"DPAPI:") else (_ for _ in ()).throw(RuntimeError("bad")),
+    )
+
+    large_record = {
+        "client_id": "oaiapp_dyn_win_760",
+        "access_token": "eyJ" + ("A" * 1600),
+        "refresh_token": "rt_" + ("B" * 400),
+        "id_token": "eyJ" + ("C" * 1800),
+        "expires_at": int(time.time()) + 3600,
+        "account_label": "u***@example.com",
+    }
+    assert len(json.dumps(large_record).encode("utf-16-le")) > 2560
+
+    chatgpt_siwc._write_record("chatgpt_subscription", large_record)
+    loaded = chatgpt_siwc._read_record("chatgpt_subscription")
+    assert loaded == large_record
+    assert capped_vault.items == {}
+
+    chatgpt_siwc._delete_record("chatgpt_subscription")
+    assert chatgpt_siwc._read_record("chatgpt_subscription") is None
+
+
+def test_windows_siwc_migrates_legacy_winvault_record_to_dpapi_and_cleans_up(tmp_path, monkeypatch):
+    """Existing small records saved in Windows Credential Manager migrate cleanly into DPAPI."""
+    from types import SimpleNamespace
+    from backend.services.obs import settings as obs_settings
+
+    monkeypatch.setenv("AUTOCLIP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AUTOCLIP_APP_DIR", str(tmp_path))
+    monkeypatch.setattr(chatgpt_siwc, "_test_store_override", None)
+    monkeypatch.setattr(chatgpt_siwc.sys, "platform", "win32")
+
+    legacy_vault = _MemoryKeyring()
+    monkeypatch.setattr(obs_settings, "keychain", lambda: legacy_vault)
+    monkeypatch.setattr(chatgpt_siwc.ctypes, "windll", SimpleNamespace(crypt32=object()), raising=False)
+    monkeypatch.setattr(chatgpt_siwc._WindowsDpapiStore, "_protect", lambda self, data: b"DPAPI:" + data)
+    monkeypatch.setattr(
+        chatgpt_siwc._WindowsDpapiStore,
+        "_unprotect",
+        lambda self, data: data[len(b"DPAPI:") :] if data.startswith(b"DPAPI:") else (_ for _ in ()).throw(RuntimeError("bad")),
+    )
+
+    legacy_record = {
+        "client_id": "oaiapp_legacy",
+        "access_token": "small-token",
+        "refresh_token": "small-refresh",
+    }
+    service = chatgpt_siwc._service_name("chatgpt_subscription")
+    account = chatgpt_siwc._credential_account()
+    legacy_vault.set_password(service, account, json.dumps(legacy_record))
+
+    # Reading migrates from legacy WinVaultKeyring into DPAPI store and removes the old entry.
+    loaded = chatgpt_siwc._read_record("chatgpt_subscription")
+    assert loaded == legacy_record
+    assert legacy_vault.get_password(service, account) is None
+
+    # Deleting removes both DPAPI and any re-seeded legacy entry.
+    legacy_vault.set_password(service, account, json.dumps(legacy_record))
+    chatgpt_siwc._delete_record("chatgpt_subscription")
+    assert chatgpt_siwc._read_record("chatgpt_subscription") is None
+    assert legacy_vault.get_password(service, account) is None
+
+
+def test_responses_sse_handles_missing_content_type_and_utf8_without_charset(monkeypatch):
+    """Regression for #771 / #759: missing Content-Type caused TypeError in iter_lines(decode_unicode=True),
+    and text/event-stream without charset caused ISO-8859-1 mojibake on UTF-8 Chinese text.
+    """
+    import io
+    from backend.core import openai_responses_transport as ort
+
+    def _make_resp(content_type: str, body: bytes) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = 200
+        if content_type is not None:
+            resp.headers["content-type"] = content_type
+        resp.encoding = requests.utils.get_encoding_from_headers(resp.headers)
+        resp.raw = io.BytesIO(body)
+        resp.raw.decode_content = True
+        resp._content = False
+        return resp
+
+    # 1. Missing Content-Type -> encoding=None; must not raise TypeError on bytes.rstrip("\r").
+    sse_ok = (
+        b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
+        b'data: {"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-sol","output_text":"OK"}}\n\n'
+    )
+    monkeypatch.setattr(ort.requests, "post", lambda *a, **kw: _make_resp("", sse_ok))
+    res = call_responses_stream(
+        api_base="https://api.openai.com/v1",
+        model="gpt-6.2-sol",
+        input_messages=[{"role": "user", "content": "Reply OK."}],
+        token_provider=lambda _force: "tok-test",
+    )
+    assert res.content == "OK"
+    assert res.model == "gpt-6.2-sol"
+
+    # 2. text/event-stream without charset -> must decode as UTF-8, not ISO-8859-1 mojibake.
+    sse_zh = (
+        'data: {"type":"response.output_text.delta","delta":"精彩片段分析完成"}\n\n'
+        'data: {"type":"response.completed","response":{"id":"r2","model":"gpt-6.2-sol"}}\n\n'
+    ).encode("utf-8")
+    monkeypatch.setattr(ort.requests, "post", lambda *a, **kw: _make_resp("text/event-stream", sse_zh))
+    res_zh = call_responses_stream(
+        api_base="https://api.openai.com/v1",
+        model="gpt-6.2-sol",
+        input_messages=[{"role": "user", "content": "你好"}],
+        token_provider=lambda _force: "tok-test",
+    )
+    assert res_zh.content == "精彩片段分析完成"
+
+    # 3. Variant event shapes: response.done + object delta + output_text.done fallback.
+    sse_variant = (
+        b'data: {"type":"response.output_text.delta","delta":{"text":"Hi "}}\n\n'
+        b'data: {"type":"response.output_text.done","text":"Hi there"}\n\n'
+        b'data: {"type":"response.done","response":{"id":"r3","model":"gpt-6.2-sol","status":"completed"}}\n\n'
+    )
+    monkeypatch.setattr(ort.requests, "post", lambda *a, **kw: _make_resp("text/event-stream; charset=utf-8", sse_variant))
+    res_var = call_responses_stream(
+        api_base="https://api.openai.com/v1",
+        model="gpt-6.2-sol",
+        input_messages=[{"role": "user", "content": "hi"}],
+        token_provider=lambda _force: "tok-test",
+    )
+    assert res_var.content == "Hi "
+
+
+def test_siwc_validation_and_provider_classify_http_and_sse_errors_accurately(siwc_env, monkeypatch):
+    """Regression for #771: HTTP 404/403/400 and SSE response.failed must preserve real error classification."""
+    import io
+    from backend.core import openai_responses_transport as ort
+    from backend.core.llm_providers import ChatGPTSubscriptionProvider
+    from backend.core.upstream_errors import UpstreamErrorType, classify_exception
+
+    _complete_browser_sign_in(siwc_env)
+    conn = ai_models.Connection(id="chatgpt_subscription", name="ChatGPT", provider="chatgpt_subscription")
+
+    def _json_resp(status: int, payload: dict) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = status
+        resp.headers["content-type"] = "application/json"
+        resp.encoding = "utf-8"
+        resp._content = json.dumps(payload).encode("utf-8")
+        return resp
+
+    # 1. HTTP 404 model_not_found must classify as model_not_found (not connection).
+    monkeypatch.setattr(
+        ort.requests,
+        "post",
+        lambda *a, **kw: _json_resp(404, {"error": {"code": "model_not_found", "message": "The model does not exist"}}),
+    )
+    val_404 = validate_connection(conn, "gpt-6.2-sol", purpose="analysis")
+    assert val_404.ok is False
+    assert val_404.error_type == "model_not_found"
+    assert val_404.http_status == 404
+
+    # 2. ChatGPTSubscriptionProvider.call preserves model_not_found on SSE response.failed instead of unknown.
+    sse_failed = (
+        b'data: {"type":"response.failed","response":{"error":{"code":"model_not_found","message":"The model gpt-6.2-sol does not exist"}}}\n\n'
+    )
+
+    def _sse_failed_resp(*a, **kw) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["content-type"] = "text/event-stream; charset=utf-8"
+        resp.encoding = "utf-8"
+        resp.raw = io.BytesIO(sse_failed)
+        resp.raw.decode_content = True
+        resp._content = False
+        return resp
+
+    monkeypatch.setattr(ort.requests, "post", _sse_failed_resp)
+    prov = ChatGPTSubscriptionProvider(model_name="gpt-6.2-sol", connection_id="chatgpt_subscription")
+    with pytest.raises(Exception) as exc_info:
+        prov.call("hello")
+    assert classify_exception(exc_info.value).error_type is UpstreamErrorType.MODEL_NOT_FOUND
+
+    # 3. network_error classifies as CONNECTION instead of collapsing to unknown.
+    monkeypatch.setattr(
+        ort,
+        "call_responses_stream",
+        lambda **kw: (_ for _ in ()).throw(ResponsesTransportError("network_error", "Could not reach ChatGPT.", retryable=True)),
+    )
+    with pytest.raises(Exception) as net_exc:
+        prov.call("hello")
+    assert classify_exception(net_exc.value).error_type is UpstreamErrorType.CONNECTION
+
+
+def test_model_registry_discover_uses_live_siwc_models_when_connected(siwc_env, monkeypatch):
+    """Regression for #771 Part 2: /ai-models/discover must return live account models for connected SIWC."""
+    import asyncio
+    from backend.core import model_registry as registry
+
+    async def _no_remote_metadata():
+        return None
+
+    monkeypatch.setattr(registry, "_ensure_metadata", _no_remote_metadata)
+    # Override mock server models to newer GPT-6.x slugs absent from static provider_presets.json.
+    monkeypatch.setattr(
+        chatgpt_siwc,
+        "list_models",
+        lambda _cid="chatgpt_subscription": [
+            {"id": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol"},
+            {"id": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra"},
+            {"id": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra"},
+        ],
+    )
+    conn = ai_models.Connection(
+        id="chatgpt_subscription",
+        name="ChatGPT",
+        provider="chatgpt_subscription",
+        base_url=siwc_env["api_base"],
+    )
+
+    # Disconnected -> preview catalog fallback.
+    disconnected = asyncio.run(registry.discover(conn, refresh=True))
+    assert disconnected["source"] == "catalog"
+    assert disconnected.get("preview") is True
+
+    # Connected -> live account models with analysis=True and kind='language'.
+    _complete_browser_sign_in(siwc_env)
+    live = asyncio.run(registry.discover(conn, refresh=True))
+    assert live["source"] == "live"
+    assert not live.get("preview")
+    ids = [m["id"] for m in live["models"]]
+    assert ids == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]
+    assert all(m["analysis"] is True and m["kind"] == "language" for m in live["models"])
+
+
+@pytest.mark.parametrize("exc_cls_name", ["JobStopped", "ProjectDeleted", "ServiceRestarted"])
+def test_responses_stream_propagates_cancellation_exceptions_unchanged(siwc_env, monkeypatch, exc_cls_name):
+    """Regression: cancellation raised during SSE parsing must not be wrapped as ResponsesTransportError."""
+    import io
+    import requests
+    from backend.core import openai_responses_transport as ort
+    from backend.core import project_cancellation
+
+    _complete_browser_sign_in(siwc_env)
+    exc_cls = getattr(project_cancellation, exc_cls_name)
+
+    def _sse_resp(*a, **kw) -> requests.Response:
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["content-type"] = "text/event-stream; charset=utf-8"
+        resp.encoding = "utf-8"
+        resp.raw = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"hi"}\n\n')
+        resp.raw.decode_content = True
+        resp._content = False
+        return resp
+
+    monkeypatch.setattr(ort.requests, "post", _sse_resp)
+    monkeypatch.setattr(
+        project_cancellation,
+        "checkpoint",
+        lambda *_a, **_kw: (_ for _ in ()).throw(exc_cls() if exc_cls_name == "ServiceRestarted" else exc_cls("stopped")),
+    )
+    with pytest.raises(exc_cls):
+        ort.call_responses_stream(
+            api_base=siwc_env["api_base"],
+            model="gpt-5.4-mini",
+            input_messages=[{"role": "user", "content": "hi"}],
+            token_provider=lambda _force: "tok-test",
+        )

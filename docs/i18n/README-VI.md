@@ -31,14 +31,9 @@ dành cho Douyin, Xiaohongshu, TikTok, Reels, YouTube Shorts, Bilibili hoặc Yo
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -307,7 +302,16 @@ Bên trong Docker, `localhost` trỏ tới chính container đó. Hãy trỏ t�
       Cảm ơn <strong>APIMart</strong> đã tài trợ cho dự án này! <strong>APIMart</strong> là nền tảng API chi phí thấp dành cho tạo ảnh &amp; video AI — GPT-Image-2 chỉ từ <strong>$0.006/ảnh</strong>, hơn <strong>160+</strong> ảnh cho mỗi đô la. Một API bất đồng bộ duy nhất bao phủ cả ảnh và video: gửi tác vụ, nhận ID và lấy kết quả qua polling hoặc callback. Xử lý hàng loạt hàng chục nghìn ảnh không lo timeout, chuyển đổi mô hình mà không cần sửa code. Trả phí theo mức dùng, không phí hàng tháng — <a href="https://go.apimart.ai/tw-autoclip">đăng ký tại đây</a> để bắt đầu.
     </td>
   </tr>
-  </table>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      Cảm ơn <strong>SSY Cloud (胜算云)</strong> đã tài trợ AutoClip! <strong>SSY Cloud</strong> là cổng định tuyến mô hình AI tất cả trong một tương thích OpenAI — một API key duy nhất dùng được các mô hình ngôn ngữ, thị giác, hình ảnh và video hàng đầu, địa chỉ đã được cấu hình sẵn trong AutoClip. Đăng ký qua <a href="https://www.shengsuanyun.com/?from=AutoClip">liên kết AutoClip này</a> để nhận <strong>¥5 số dư miễn phí</strong>.
+    </td>
+  </tr>
+</table>
 
 ## Liên kết giới thiệu
 

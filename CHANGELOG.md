@@ -7,7 +7,121 @@
 
 ## [未发布]
 
-- 项目结果页新增原片时间线。可以按原素材时码浏览草稿镜头或已有切片，点击一段即可回看上下文。
+_（本周尚无改动）_
+
+## [1.6.8] - 2026-12-03
+
+### 要点
+
+#### English
+- Streamlined **Clip Editor & Unified `VideoCard`**: unified clip, draft, and output cards with dark cinema backdrop, non-overlapping duration badge, inline title edit, compact feedback modal, visual frame cover generator with dedicated **Cover** tab, and a focused 3-tab editor (`Frame | Captions | Cover`) alongside one-click **NLE Project Export** (Jianying / CapCut / Premiere / DaVinci / FCP)
+- Fixed **#798 infinite autosave loop** after one-click portrait framing (draft revision incrementing every 1.5s) and **#796 portrait blur bars** on already-vertical videos in `classic` / `tiktok` exports
+- Fixed **v1.6.7 P1 pipeline stability cluster** (PR #800, Refs #799): forwarded `source_window` to visual analysis for >2h videos, cached rejected Ollama thinking params (`think` / `reasoning_effort`) and tolerated bracketed frame refs in `decode_json`, added zero-balance precheck (`GET /user/balance`) for DeepSeek before billable calls, and ran `preflight.check` on subtitle-less retry to stop `whisper_not_installed` loops
+- Resolved **4 confirmed Major issues** from PR #794 (SIWC cancellation propagation, model-specific validation failure precedence, classic bare fallback layout safety, live updater deferral check) and **portrait HTML template aspect guard & editorial right-rail caption bounds** (PR #782, Refs #765, thanks `@YxYL6125`)
+
+#### 中文
+- **统一 `VideoCard` 与极简 3-Tab 编辑器收口**：统一高光片、草稿与成片卡片视觉与交互（影院暗底、不遮挡时长角标、行内改标题、轻量反馈弹窗、常显模板与可视化抽帧封面生成器），编辑器收敛为清爽三栏（`画面 | 字幕 | 封面`），并正式提供 **NLE 工程无损导出**（剪映 / CapCut / Premiere / DaVinci / FCP）
+- 修复 **#798 一键竖屏后自动保存无限循环**（草稿版本号每 1.5 秒自增、永远判定未保存）与 **#796 竖屏原片在 `classic` / `tiktok` 下异常出现模糊背景条**的问题
+- 修复 **v1.6.7 主链路 P1 稳定性聚类**（PR #800，关联 #799）：超长视频窗口（`source_window`）透传至视觉分析防止秒崩、缓存 Ollama 混合思考模型被拒参数并兼容正文帧号方括号、DeepSeek 零余额调用前免费预检（零计费拦截 HTTP 402）、Windows 无字幕链接重试前置 `preflight.check` 阻断 `whisper_not_installed` 死循环
+- 合入 **PR #794 四项高危修复**（SIWC 取消信号穿透、单模型校验失败优先级、经典裸视频兜底 `window` 布局容错、自动更新延迟判断读取实时任务数）以及 **PR #782 竖屏 HTML 模板切横屏保护与 `editorial` 字幕右侧安全区收敛**（关联 #765，感谢 `@YxYL6125`）
+
+### Fixes & Improvements
+
+- **Unified `VideoCard`, Lean 3-Tab Clip Editor & Visual Cover Generator**: Consolidated `ClipCard`, `DraftResultCard`, and `OutputVariantCard` into a single `VideoCard` with synchronized aspect/duration/cover display, inline title editing, compact feedback modal, always-visible templates on the home page, QuickTime-style trim/split with smooth handle dragging, inline scene-filtered caption editing, and a dedicated **Cover** tab with visual frame capture and lightbox preview; retired the standalone Hook tab in Edit to keep the editor focused as a lean 3-tab escape hatch (`Frame | Captions | Cover`).
+- **Autosave Stability (#798)**: Passed `sentSnapshot` on `COMMIT_SAVED` so backend-normalized default fields (such as `CropPoint.ease = 0` after one-click portrait auto-framing) cleanly reconcile to `saved` instead of looping 1.5s autosaves.
+- **P1 Pipeline Stability & Portrait Blur Fix (PR #800, Refs #799, #796)**: Forwarded `source_window` into `intelligence.analyze()` and `analyze_game_chapters()` so trimmed windows of >2h videos validate and sample strictly within `[start, end]`; added a thread-safe 10-minute `(base_url, model)` cache for rejected Ollama `think`/`reasoning_effort` params and allowed scalar bracket citations alongside a unique JSON object in `decode_json()`; added fail-open DeepSeek `GET /user/balance` precheck (`billable_calls_before_failure = 0`); enforced `preflight.check` on `retry_command` for local subtitle-less media; kept already-portrait sources in `crop` mode on non-interview vertical platforms instead of adding blur bars and wired `ImportOptions.portrait_layout` into `_apply_framing()`.
+- **SIWC, Settings, Render & Updater Hardening (PR #794)**: Propagated `JobStopped`/`ProjectDeleted`/`ServiceRestarted` out of `call_responses_stream()`, enforced explicit model-specific validation failures even when account probe failed with `unknown`, normalized non-bare `window` layout to `fit` in classic bare-video fallback, and read live `runningCount` before presenting desktop update prompts.
+- **Portrait HTML Template Aspect Guard & Editorial Caption Bounds (PR #782, Refs #765, thanks `@YxYL6125`)**: Skipped portrait-only HTML overlays (`downgrade_reason="aspect_mismatch"`) when exporting non-portrait drafts, scaled fallback ASS `PlayRes` and nameplate geometry to the actual output dimensions, bounded `#zh .p.acc` wrapping with centered pop origin, and tightened `editorial` right safe inset (`140px`) on right-rail platforms (`douyin`, `tiktok`, `instagram_reels`, `youtube_shorts`).
+- **Docs & Sponsor Housekeeping (PR #784, #791, #795)**: Added SSY Cloud sponsor credits across all 20 READMEs and fixed broken links in `SECURITY.md` (thanks `@es-77`).
+
+### 修复与改进
+
+- **统一 `VideoCard`、极简 3-Tab 编辑器与可视化封面生成器**：将原有三种卡片统一为 `VideoCard`，同步画幅/时长/封面与行内标题编辑，优化反馈弹窗与首屏常显模板；重构双栏编辑器并保留 `画面 | 字幕 | 封面` 三大核心标签页，新增抽帧可视化封面与大图预览。
+- **一键竖屏自动保存循环修复（#798）**：在 `COMMIT_SAVED` 中传入 `sentSnapshot` 比对发送快照，避免后端补全 `CropPoint.ease = 0` 等默认值后被误判为持续未保存而无限触发 1.5s 自动保存。
+- **v1.6.7 主链路 P1 稳定性与 #796 竖屏模糊修复（PR #800，关联 #799、#796）**：`intelligence.analyze()` 与 `analyze_game_chapters()` 接入 `source_window` 窗口校验与采样；为 Ollama 混合思考模型新增 10 分钟参数拒绝缓存并在 `decode_json()` 中兼容正文方括号引用；为 DeepSeek 接入 `GET /user/balance` 免费预检（0 余额零计费拦下 402）；在 `retry_command` 补齐无字幕本地素材 `preflight.check`；竖屏原片在无人物轨迹时保持 `crop` 不再强加模糊背景条，并透传 `portrait_layout`。
+- **SIWC、模型校验、渲染兜底与更新弹窗加固（PR #794）**：SIWC 流式解析穿透取消/删除/重启异常；账号未知探测告警不再屏蔽已明确失败的单模型校验；经典渲染裸视频兜底将 `window` 布局归一为 `fit`；桌面更新提示改为读取实时活跃任务数决定是否延迟弹出。
+- **竖屏 HTML 模板画幅守卫与 `editorial` 字幕安全区（PR #782，关联 #765，感谢 `@YxYL6125`）**：草稿切换非竖屏导出时跳过仅支持竖屏的 HTML 叠加层（遥测记录 `aspect_mismatch`）并按实际画幅缩放经典 ASS 与铭牌；约束 `editorial` 强调词折行与居中缩放，并在抖音/TikTok/Reels/Shorts 下收紧右侧安全边距至 `140px`。
+- **文档与赞助商整理（PR #784、#791、#795）**：20 语 README 同步胜算云赞助商说明，修复 `SECURITY.md` 失效相对链接（感谢 `@es-77`）。
+
+## [1.6.7] - 2026-12-02
+
+### 要点
+
+#### English
+- Fixed **Sign in with ChatGPT (Beta)** connection tests, settings save readiness, and Studio generation failures (#771, #773, #772, #759): repaired SSE UTF-8 decoding, `JOSEError` token verification, accurate upstream error classification (`network_error` / `stream_interrupted` / 403 / 404), OAuth save persistence, and live account model discovery in Settings
+- Hardened **Google Gemini 404 & 503 resilience**: official Gemini text, vision, and connection tests now automatically fall back across `gemini-2.5-*`, `gemini-3.*`, and `gemini-3-flash-preview` on retired-model 404s and active clip-job 503 overload spikes (including chained 404 → 503 fallback to `gemini-3.5-flash-lite`)
+- Fixed **Ollama local 404/400 failures & `cover_frame` vision storms**: classified Ollama's `model '...' not found` 404 as `MODEL_NOT_FOUND` (unlocking automatic fallback to pulled local models), stripped top-level `reasoning_effort` and retried local HTTP 400 non-stream, capped local `cover_frame` thumbnails, added a `cover_frame` circuit breaker, and auto-substituted vision-unsupported 400 preset models (e.g. APIMart `deepseek-v4-flash`)
+- Integrated community fixes for **Final Cut Pro FCPXML 1.10 schema order** (`#770`, thanks `@Deeeeex`), **macOS `Heiti SC` Chinese subtitle rendering hang** (`#778`, fixes `#777`, thanks `@pedroberaldo87`), **Korean Hangul full-width caption wrapping** (`#776`, thanks `@jasonkim9068`), and **DashScope ASR `/v1` URL normalization**
+
+#### 中文
+- 修复 **ChatGPT 订阅登录（Beta）连接测试、设置保存与成片失败**（#771、#773、#772、#759）：修复 SSE 流 UTF-8 解码与事件解析、`JOSEError` 令牌校验、`network_error`/`stream_interrupted`/403/404 错误精准归类、OAuth 连接保存就绪判定，并支持在设置页直接刷新展示账号可用模型列表
+- 全面加固 **Google Gemini 404 与 503 自动回退**：官方 Gemini 文本、视觉与连接测试现已覆盖 `gemini-2.5-*`、`gemini-3.*` 与 `gemini-3-flash-preview` 下线 404 及剪辑任务期间 503 过载回退（支持 404 → 503 链式继续回退至 `gemini-3.5-flash-lite`）
+- 修复 **Ollama 本地 404/400 失败与 `cover_frame` 视觉重复刷错**：修复 Ollama `model '...' not found` 404 误报为 `bad_base_url` 的问题（解锁连接测试自动切换本机已拉取模型）；剥离顶层 `reasoning_effort` 并对本地 400 增加非流式重试；为 `cover_frame` 增加 `(base_url, model)` 熔断器与本机候选图上限，并在预设模型视觉 400 不支持时自动切换同服务商视觉模型（解决 APIMart `deepseek-v4-flash` 高频 400）
+- 合入社区修复：**Final Cut Pro FCPXML 1.10 子元素顺序**（PR #770，感谢 `@Deeeeex`）、**macOS 中文字幕 `STHeiti` → `Heiti SC` 卡死修复**（PR #778，修复 #777，感谢 `@pedroberaldo87`）、**韩文音节全角字幕换行宽度**（PR #776，感谢 `@jasonkim9068`），以及 **DashScope 云端转写 `/v1` 地址规范化**
+
+### Fixes & Improvements
+
+- **Sign in with ChatGPT (SIWC) Transport, Save Readiness & Live Models (#771, #773, #772, #759)**: Switched `openai_responses_transport.py` SSE parsing to explicit UTF-8 byte decoding (`iter_lines(decode_unicode=False)`) with `budget_watch` and cancellation checkpoints, handled `response.done`, object `delta`, `output_text.done`, and `failed`/`incomplete` terminal events, caught `JOSEError` in `verify_id_token`, kept freshly refreshed access tokens usable during transient JWKS outages, mapped all SIWC transport error codes away from `unknown`, recognized connected `oauth_status` in `connectionReady`/`persistableConnection`, and enabled live `chatgpt_subscription` model discovery with a Refresh action in `ProviderDetail`.
+- **Clip-Finder Window Splitting, Retries, 5xx/Transport Classification, Proxy Parity & Atomic Reload**: Automatically bisected oversized (`HTTP 413` / context-length `400`) or output-truncated (`finish_reason=length/max_tokens`) clip-finder windows and skipped safety-blocked windows in multi-window runs; separated transport retries (up to 3 exponential-backoff retries) from format repairs (2 attempts) and let multi-window transient exhaustion drop only the failed window while preserving surviving clips; classified all HTTP 5xx (including Cloudflare 520–524 HTML and 529 JSON), HTML `200` proxy pages (`bad_endpoint`), Gemini safety/empty-candidate responses (`ModelResponseInvalid`), and real transport/socket exceptions (`httpx.TransportError`, `requests.RequestException`, `OSError`, `[WinError 10054]`, malformed SSE) accurately; added production direct-without-proxy retry matching validation; made `LLMManager` hot-reload atomic, exposed `init_error_type` to distinguish provider initialization errors from missing API keys, allowed unclassified `unknown` probe warnings without hard-blocking generation, and unified local concurrency (`workers() == 1`) via `is_local_model` for LAN/IPv6 Ollama.
+- **Gemini 404 & 503 Resilience**: Added shared bounded `gemini_fallback_candidates()` across `GeminiProvider.call()`, Studio `vision_call()`, and `provider_validation._validate_resolved()` covering `gemini-2.5-*`, `gemini-3.*`, and `gemini-3-*` (`gemini-3-flash-preview`) 404s, active clip-job 503 overloads, chained 404 → 503 recovery, and in-session remembering of 404 fallback models so subsequent chunks skip repeated 404 probes.
+- **Ollama 404/400 & Vision Cover-Frame Hardening**: Matched `model ... not found` HTTP 404 as `UpstreamErrorType.MODEL_NOT_FOUND` in `upstream_errors.py`; stripped top-level `reasoning_effort` and added single non-stream 400 fallback for local URLs in `OpenAIProvider.call()` and `intelligence.vision_call()`; classified vision HTTP 400 rejections as `vision_unsupported` with preset auto-substitution; capped local `cover_frame` candidates to 3×256px thumbnails and added a 10-minute `(base_url, model)` circuit breaker in `cover_design.py`.
+- **Job Orchestration, Visual/Timeline Resilience, Render & Updater Hardening**: Relaxed the legacy 4-step timeline `min_clip_sec` floor when strict filtering drops all candidates; dropped individual out-of-bounds visual highlights instead of discarding the whole batch and kept `scan` highlights when dense `refine` times out; capped LLM boundary refinement to `AUTO_RENDER_LIMIT`, obeyed local concurrency, and degraded to sentence bounds on step timeout; prevented transient progress-write lock errors from aborting healthy renders; moved `confirm_project` preflight checks outside `store.lock`; auto-retried transient render failures (e.g. Windows `WinError 32` file locks) once before settling as `partial`; recognized transcribed `metadata/*.srt` on resume (and cleared it on fresh redo); degraded subtitle translation 300s step timeouts to original captions; reported `timeline_empty` instead of `completed` when manual content slicing yields zero drafts; added bundled `NotoSansSC-Medium.ttf` font fallback, `ffprobe` video-stream tail clamping, full HTML overlay exception downgrade to `classic`, overlong hook ellipsis truncation, `preflight` duration fallback, unified retryable atomic renames, safe temp-dir cleanup, working Whisper `HF_HUB_DOWNLOAD_TIMEOUT` / `HF_HUB_ETAG_TIMEOUT`, and desktop updater deferral while generation/render jobs are active.
+- **DashScope Cloud ASR URL Normalization**: Normalized custom DashScope URLs ending in `/v1` before appending `/api/v1` in `cloud_transcription.py` to prevent `/v1/api/v1` HTTP 404s.
+- **FCPXML 1.10 DTD Compliance (PR #770, thanks `@Deeeeex`)**: Reordered `<asset-clip>` children in `backend/services/studio/nle_export.py` to match the FCPXML 1.10 schema (`<adjust-transform>` before `<marker>` and `<title>`).
+- **macOS `Heiti SC` Subtitle Fallback, Redesigned Drag-to-Applications DMG & Smoke Verification (PR #778, fixes #777, thanks `@pedroberaldo87`)**: Replaced the nonexistent `STHeiti` font family with `Heiti SC` in macOS subtitle fallback configuration, enabled real CJK subtitle rendering (`subtitles=True`) in `scripts/verify_macos_bundle.py`, and redesigned the macOS DMG installer with a Calm Premium Retina (`@2x`) drag-to-`Applications` layout, custom volume icon, and deterministic `.DS_Store` icon alignment.
+- **Korean Hangul Caption Layout Width (PR #776, thanks `@jasonkim9068`)**: Counted precomposed Hangul syllables as full-width cells in `caption_layout.py` so Korean and mixed Korean/Latin lines wrap within the line limit.
+- **Release Tooling Guardrail**: Extended `scripts/bump_version.py` to keep `server.json`, `mcpb/manifest.json`, and `mcpb/pyproject.toml` synchronized and verified in `--check`.
+
+### 修复与改进
+
+- **ChatGPT 订阅登录（SIWC）流式传输、保存就绪与实时模型列表（#771、#773、#772、#759）**：将 `openai_responses_transport.py` 改为显式 UTF-8 字节流解码并接入 `budget_watch` 与取消检查点，补全 `response.done`、对象 `delta`、`output_text.done` 及 `failed`/`incomplete` 终态处理；在 `verify_id_token` 中捕获 `JOSEError` 且在 JWKS 短暂不可达时不阻断已刷新令牌；全量映射 SIWC 传输错误码避免落入 `unknown`；在前端 `connectionReady`/`persistableConnection` 中识别已连接 OAuth 状态；并在设置页接入实时模型发现与刷新按钮。
+- **挑片窗口二分、重试、5xx/传输异常分类、代理直连一致与热重载原子性**：在挑片遇到上下文超限（`413`/超长 `400`）或输出截断（`finish_reason=length/max_tokens`）时自动将窗口二分续跑，多窗口遇到内容拦截跳过单窗保留其余片段；将挑片传输重试（最多 3 次指数退避）与格式修复（2 次）解耦计数，多窗口瞬时失败只丢该窗口保留其余成功片段；精准归类全部 5xx（含 Cloudflare 520–524 HTML 与 529 JSON）、HTML `200` 错页（`bad_endpoint`）、Gemini 内容拦截/空候选（`ModelResponseInvalid`）及真实传输/断流异常；为生产 OpenAI/Gemini 请求补齐坏代理直连回退；将 `LLMManager` 热重载改为先建后换，暴露 `init_error_type` 区分初始化异常与缺密钥，未分类 `unknown` 探测告警不再永久阻断生成，并统一用 `is_local_model` 判定本地并发（内网/IPv6 Ollama 并发=1）。
+- **Gemini 404 与 503 自动回退**：在 `GeminiProvider.call()`、Studio `vision_call()` 与 `provider_validation._validate_resolved()` 中接入统一的 `gemini_fallback_candidates()` 回退策略，覆盖 `gemini-2.5-*`、`gemini-3.*`、`gemini-3-flash-preview` 404、剪辑任务 503 过载、404 → 503 链式回退，并记住 404 回退成功后的模型避免后续分片重复踩 404。
+- **Ollama 404/400 与 `cover_frame` 视觉保护**：在 `upstream_errors.py` 中将 `model ... not found` 404 识别为 `MODEL_NOT_FOUND`；剥离顶层 `reasoning_effort` 并对本地地址 400 补齐一次非流式重试；将模型视觉 400 拒收归类为 `vision_unsupported` 并对预设模型自动替换同服务商视觉模型；在 `cover_design.py` 中对本地模型限缩至 3 张 256px 缩略图并加入 10 分钟 `(base_url, model)` 熔断器。
+- **任务编排、视觉/时间线兜底、渲染与自动更新防中断加固**：旧版 4 步时间线全被过滤时自动放宽最短时长下限；视觉高光按条剔除越界候选并在精扫超时时保留粗扫结果；边界精修按 `AUTO_RENDER_LIMIT` 收敛、遵守本地并发并在步骤超时后降级为句界对齐；渲染进度写入遇锁超时不再中断健康成片；`confirm_project` 释放全局锁后再做外部探测；渲染遇到瞬时文件锁（`WinError 32` 等）在结算为 `partial` 前自动重试一次；断点续跑同时识别转写写入 `metadata/*.srt` 的字幕并在“从头重做”时清理；渲染期翻译 300s 步骤超时降级保留原字幕；手动内容切片零草稿准确报错 `timeline_empty`；补齐内置 `NotoSansSC-Medium.ttf` 字体兜底、`ffprobe` 视频流尾部裁切、HTML 覆盖层全量异常降级经典渲染、超长开头文案自动截断省略号、`preflight` 时长探测兜底、产物改名重试、临时目录安全清理、Whisper `HF_HUB_DOWNLOAD_TIMEOUT` / `HF_HUB_ETAG_TIMEOUT` 生效修复，以及存在制作中项目时延迟弹出桌面自动更新并禁用一键重启。
+- **DashScope 云端转写 URL 规范化**：在 `cloud_transcription.py` 中去除末尾 `/v1` 后再拼接 `/api/v1`，避免拼出 `/v1/api/v1` 404。
+- **FCPXML 1.10 节点顺序修复（PR #770，感谢 `@Deeeeex`）**：按 FCPXML 1.10 DTD 规范调整 `nle_export.py` 中 `<asset-clip>` 子元素顺序（`<adjust-transform>` 位于 `<marker>` 与 `<title>` 之前）。
+- **macOS `Heiti SC` 字幕字体回退、全新 Retina 拖入安装 DMG 与冒烟验证（PR #778，修复 #777，感谢 `@pedroberaldo87`）**：将 macOS 字幕默认回退字体从不存在的 `STHeiti` 替换为系统内置 `Heiti SC`，在 `scripts/verify_macos_bundle.py` 中开启真实中文字幕渲染验证，并全新设计了 macOS DMG 安装界面（`@2x` Retina 引导背景、精排左右卡片与箭头动线、`Applications` 快捷入口与自定义卷标图标）。
+- **韩文全角字幕换行宽度修复（PR #776，感谢 `@jasonkim9068`）**：在 `caption_layout.py` 中将预组合韩文音节按全角宽度计算，修复韩文及韩英混排字幕超宽溢出。
+- **发版版本号同步防呆**：扩展 `scripts/bump_version.py`，同步更新并校验 `server.json`、`mcpb/manifest.json` 与 `mcpb/pyproject.toml`。
+
+## [1.6.6] - 2026-12-01
+
+### 要点
+
+#### English
+- Redesigned the **Studio Editor Workbench**: 3-pane desktop layout with a collapsible draft rail, continuous multi-scene virtual timeline (trim, split, undo/redo, autosave), direct stage framing drag, and contextual inspector
+- Added **Hook Studio (First 3 Seconds)**: generate 3 opening hook headlines with multi-select batch version creation, plus an independent grounded **Highlight Lead-in** switch to preview and prepend a high-energy soundbite at `0:00`
+- Added **Native NLE Project Export**: export non-destructive timelines with synchronized SRT subtitles and `[HOOK]` markers to **Premiere Pro / DaVinci Resolve (XML)**, **Final Cut Pro (FCPXML)**, **EDL**, and **JianyingPro / CapCut** (including 1-click local desktop draft writing)
+- Added **Source Timeline** on the project results page (#761), expanded the **Turnkey MCP Agent Ecosystem** (#758), fixed the **Windows Sign in with ChatGPT 2560-byte Credential Manager loop** via DPAPI (#760), and updated the default blank OpenAI cover model to `gpt-image-2.5-flare` (#764)
+
+#### 中文
+- 全新升级 **Studio 三栏精剪工作台**：左侧可折叠草稿列表、底部连续多镜头虚拟时间轴（支持修剪、分割、撤销/重做与自动保存）、画面直拖取景与右侧分 Tab 检查器
+- 新增 **「开场 · 黄金前 3 秒」（Hook Studio）**：一键生成 3 种角度的开场大字方案并支持多选批量存为新版本，同时独立支持「高光原声前置」开关，可试听并把精彩片段前置到 `0:00` 冷开场
+- 新增 **剪辑工程无损导出（NLE Export）**：支持导出 **Premiere Pro / DaVinci Resolve（XML）**、**Final Cut Pro（FCPXML）**、**EDL** 与 **剪映 / CapCut 草稿**（桌面端支持直写本机剪映/CapCut 草稿目录），完整保留分段、画幅构图、字幕与 `[HOOK]` 标记
+- 新增项目结果页**原片时间线**与全量切片翻页修复（#761）、升级 **MCP Agent 工具生态**（#758）、修复 **Windows 端 ChatGPT 订阅登录 2560 字节凭据超限死循环**（#760），并将 OpenAI 封面留空默认模型更新为 `gpt-image-2.5-flare`（#764）
+
+### Fixes & Improvements
+
+- **Studio 3-Pane Workbench (`studio_workbench_v2`)**: Rebuilt `StudioEditor` into a 3-pane desktop workspace with a collapsible `ClipRail`, continuous `TimelineStrip` (drag-trim handles, playhead split `S`, one-click Tight Cut, keyboard shortcuts, undo/redo, and 1.5s autosave), direct horizontal crop drag on the video stage, contextual `EditorInspector`, and quick workbench entrypoints on `ProjectCard` and `ProjectDetailPage`.
+- **Hook Studio — First 3 Seconds (`studio_hook_studio_v1`)**: Added `Scene.role` (`main` / `hook`), reserved `Draft.audio_tracks` for upcoming multi-track audio workflows, added `POST /api/v1/studio/{project_id}/hook-variants` (3 orthogonal hook headline angles + strictly grounded highlight cue candidates), and built `HookPanel` with multi-select batch draft creation, decoupled **Highlight Lead-in** audition & `0:00` prepend toggle, `[HOOK]` NLE markers, and `studio_hook_applied` analytics.
+- **Native NLE Project Export (`studio_nle_export_v1`)**: Added `backend/services/studio/nle_export.py` and Studio NLE routes (`/nle/destinations`, `/drafts/{draft_id}/export-nle`, `/nle/{artifact_id}`) supporting Premiere/Resolve FCP7 XML, Final Cut Pro FCPXML 1.10, CMX 3600 EDL, and JianyingPro / CapCut `draft_content.json` (ZIP archive download or direct local draft folder write in desktop mode), integrated into the Export dialog via a `Render MP4 | Export NLE Project` switcher with `studio_nle_exported` analytics.
+- **Feature Flags & Kill-Switches**: Gated `studio_workbench_v2`, `studio_nle_export_v1`, and `studio_hook_studio_v1` across frontend (`flags.defaults.json`, `flags.ts`, `FlagOverrides.tsx`) and backend (`features.py`, 503 kill-switches in `studio.py`), supporting remote/local overrides, `autoclip_safe_mode`, and `AUTOCLIP_FLAGS`.
+- **Source Timeline & Clip Pagination Fixes (#761, thanks `@Deeeeex`)**: Added `SourceTimeline` on the project results page to inspect draft scenes and existing clips along the source video timeline; fixed `projectApi.getClips` pagination beyond 20 clips with explicit incomplete-list retry handling and millisecond timestamps; hardened `PublishClipPage` / `PublishWeekPage` against stale cover responses and cross-project mismatches.
+- **Turnkey MCP Agent Ecosystem (#758)**: Expanded `backend/mcp_server.py`, `skills/autoclip`, `.cursor/rules/autoclip.mdc`, and `mcpb/manifest.json` with `list_recordings`, OBS gaming highlight workflows, MCP prompts, and agent recipes.
+- **Windows Sign in with ChatGPT Credential Storage (#760)**: Switched Windows SIWC token storage to per-user DPAPI encrypted files (`_WindowsDpapiStore`) with atomic unique temporary file replacement to bypass Windows Credential Manager's 2560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` limit, transparently migrating and cleaning up legacy `WinVaultKeyring` entries on read/write/delete.
+- **OpenAI Default Cover Model (#764, thanks `@pcbeingused33`)**: Updated the blank-model fallback for OpenAI-compatible cover generation and editing from deprecated `gpt-image-1` to `gpt-image-2.5-flare`.
+
+### 修复与改进
+
+- **Studio 三栏精剪工作台（`studio_workbench_v2`）**：将 `StudioEditor` 升级为左侧可折叠草稿条、中部画幅预览与连续多镜头虚拟时间轴（支持修剪把手、`S` 键分割、一键去停顿、撤销/重做与 1.5s 自动保存）、右侧分 Tab 属性检查器的三栏桌面工作台，支持画面直拖取景，并在首页项目卡片与项目详情页新增快捷切换入口。
+- **「开场 · 黄金前 3 秒」（`studio_hook_studio_v1`）**：新增 `Scene.role`（`main` / `hook`）并预留多轨音频结构 `Draft.audio_tracks`；新增 `POST /api/v1/studio/{project_id}/hook-variants` 接口生成 3 个角度的开场大字文案与严基于原片字幕的高光前置候选；右侧新增独立解耦的「开场大字方案」（支持多选批量「存为新版本」）与「高光原声前置」试听/一键前置开关，并同步输出 NLE `[HOOK]` 标记与 `studio_hook_applied` 埋点。
+- **剪辑工程无损导出（`studio_nle_export_v1`）**：新增 `nle_export.py` 与 `/nle/destinations`、`/export-nle`、`/nle/{artifact_id}` 接口，支持导出 Premiere / DaVinci Resolve（FCP7 XML）、Final Cut Pro（FCPXML 1.10）、CMX 3600 EDL 及剪映 / CapCut 草稿工程（支持 ZIP 下载与桌面端一键直写本机草稿目录），并接入导出弹窗模式切换器与 `studio_nle_exported` 埋点。
+- **新功能 Feature Flag 开关与后端熔断**：为 `studio_workbench_v2`、`studio_nle_export_v1`、`studio_hook_studio_v1` 全链路接入前后端特性开关（默认开启），支持远程/设置页本地开关、`autoclip_safe_mode` 安全模式全关及后端 `AUTOCLIP_FLAGS` 503 紧急熔断。
+- **项目结果页原片时间线与切片翻页修复（#761，感谢 `@Deeeeex`）**：新增 `SourceTimeline` 组件按原片时码浏览草稿镜头或已有切片并点击跳转上下文；修复 `projectApi.getClips` 旧版仅拉取第 1 页（20 条）的问题，改为全量翻页去重并补充未加载完整提示与重试按钮；修复发布页异步封面响应覆盖用户编辑的竞态。
+- **MCP Agent 生态扩展（#758）**：在 `mcp_server.py`、`skills/autoclip`、`.cursor/rules/autoclip.mdc` 与 `mcpb/manifest.json` 中补齐 `list_recordings`、OBS 游戏高光流、MCP 提示词模板与 Agent 使用配方。
+- **Windows ChatGPT 订阅登录凭据超限修复（#760）**：在 Windows 端默认使用用户态 DPAPI 加密文件存储 SIWC OAuth 凭据（采用唯一临时文件原子替换），彻底规避 Windows Credential Manager 2560 字节上限导致的登录成功后仍被踢回未登录的问题，并在读取/写入/注销时自动迁移并清理旧凭据库残留。
+- **OpenAI 封面默认模型更新（#764，感谢 `@pcbeingused33`）**：修复 OpenAI 兼容封面生成与编辑在模型留空时仍回落至已停用 `gpt-image-1` 的问题，统一更新为 `gpt-image-2.5-flare`。
 
 ## [1.6.5] - 2026-11-30
 
@@ -897,7 +1011,9 @@
 
 ### 链接
 
-- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.5...HEAD
+- [Unreleased]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.8...HEAD
+- [1.6.8]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.6...v1.6.8
+- [1.6.6]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.5...v1.6.6
 - [1.6.5]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.4...v1.6.5
 - [1.6.4]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.3...v1.6.4
 - [1.6.3]: https://github.com/zhouxiaoka/autoclip/compare/v1.6.2...v1.6.3

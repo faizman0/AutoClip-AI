@@ -44,6 +44,7 @@ class Scene(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^[a-zA-Z0-9_-]+$', min_length=1, max_length=100)
     label: str = Field(default='片段', max_length=120)
+    role: Literal['main', 'hook'] | None = None
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     evidence: str = Field(default='', max_length=1000)
@@ -201,6 +202,19 @@ class Packaging(BaseModel):
         return self
 
 
+class AudioTrack(BaseModel):
+    """Optional auxiliary audio stem (future Seed Audio 1.5 dubbing / SFX / BGM tracks)."""
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    id: str = Field(pattern=r'^[a-zA-Z0-9_-]+$', min_length=1, max_length=64)
+    kind: Literal['dubbing', 'sfx', 'bgm', 'ambience']
+    language: str = Field(default='', max_length=16)
+    file_rel: str = Field(min_length=1, max_length=240)
+    clip_start: float = Field(default=0.0, ge=0)
+    gain_db: float = Field(default=0.0, ge=-30.0, le=12.0)
+    muted: bool = False
+    provider: str = Field(default='', max_length=32)
+
+
 class Draft(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -238,6 +252,8 @@ class Draft(BaseModel):
     # (top, bottom) of burned captions as fractions of the frame height, blurred out before layout:
     # an English version of a source with Chinese captions in the picture.
     caption_mask: tuple[float, float] | None = None
+    # Reserved multi-track audio stems (e.g. Seed Audio 1.5 translated dubbing / SFX / BGM).
+    audio_tracks: list[AudioTrack] | None = Field(default=None, max_length=12)
 
     @field_validator('html_template')
     @classmethod
@@ -396,6 +412,8 @@ class ImportOptions(BaseModel):
     max_clips: int | None = Field(default=None, ge=1, le=20)
     html_template: str | None = None
     recommended_template: str | None = None
+    workflow_mode: Literal['clip', 'auto_edit'] = 'clip'
+    motion_skin: Literal['kinetic_frameless', 'warm_paper_collage', 'swiss_editorial'] = 'kinetic_frameless'
     branding: BrandingOptions = Field(default_factory=BrandingOptions)
     source_window: SourceWindow | None = None
 

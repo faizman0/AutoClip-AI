@@ -24,6 +24,12 @@ const LABELS: Record<FlagName, string> = {
   studio_template_cloner_v1: 'editing_style.clone.title',
   mcp_v2_tools: 'MCP 新工具（取消任务、剪辑风格列表）',
   chatgpt_subscription_v1: 'settings.providers.chatgpt_subscription.name',
+  studio_workbench_v2: 'studio.workbench.open_workbench',
+  studio_nle_export_v1: 'studio.nle.modeNle',
+  studio_hook_studio_v1: 'studio.hook.title',
+  studio_motion_spec_v3: 'Motion Spec v3 动效引擎',
+  studio_auto_edit_v1: 'studio.autoEdit.title',
+  studio_motion_custom_scene_v1: 'Motion Spec v3 生成式微动效沙盒',
 }
 
 const VARIANT_LABELS: Record<string, string> = {

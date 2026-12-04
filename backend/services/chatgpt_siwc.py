@@ -25,7 +25,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
-from jose import JWTError, jwt as jose_jwt
+from jose import JOSEError, JWTError, jwt as jose_jwt
 
 from backend.core.failure_logging import failure_logger
 from backend.core.path_utils import get_data_directory
@@ -255,9 +255,16 @@ class _WindowsDpapiStore:
         path = self._vault_file(service, account)
         path.parent.mkdir(parents=True, exist_ok=True)
         encrypted = self._protect(value.encode("utf-8"))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(encrypted)
-        os.replace(tmp, path)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_bytes(encrypted)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def delete_password(self, service: str, account: str) -> None:
         try:
@@ -266,9 +273,27 @@ class _WindowsDpapiStore:
             pass
 
 
+def _legacy_windows_keychain():
+    """Best-effort handle to keyring's WinVaultKeyring for migrating/cleaning pre-#760 Windows records."""
+    if _test_store_override is not None or sys.platform != "win32":
+        return None
+    try:
+        from backend.services.obs.settings import keychain
+
+        return keychain()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _get_store():
     if _test_store_override is not None:
         return _test_store_override
+    # Windows generic credentials (WinVaultKeyring / CredWrite) enforce a 2560-byte UTF-16LE
+    # blob cap (~1280 ASCII chars), which real OpenAI OIDC SIWC records routinely exceed (#760).
+    # Use OS-native per-user DPAPI file encryption as the primary Windows store instead.
+    if sys.platform == "win32":
+        if hasattr(ctypes, "windll") and hasattr(ctypes.windll, "crypt32"):  # type: ignore[attr-defined]
+            return _WindowsDpapiStore()
     try:
         from backend.services.obs.settings import keychain
 
@@ -279,9 +304,6 @@ def _get_store():
         security_bin = shutil.which("security") or ("/usr/bin/security" if os.path.isfile("/usr/bin/security") else None)
         if security_bin:
             return _MacOSKeychainStore(security_bin)
-    elif sys.platform == "win32":
-        if hasattr(ctypes, "windll") and hasattr(ctypes.windll, "crypt32"):  # type: ignore[attr-defined]
-            return _WindowsDpapiStore()
     raise RuntimeError("credential_store")
 
 
@@ -317,7 +339,23 @@ def _connected_marker(connection_id: str):
 def _read_record(connection_id: str) -> Optional[dict[str, Any]]:
     try:
         store = _get_store()
-        raw = store.get_password(_service_name(connection_id), _credential_account())
+        service = _service_name(connection_id)
+        account = _credential_account()
+        raw = store.get_password(service, account)
+        if not raw and isinstance(store, _WindowsDpapiStore):
+            legacy = _legacy_windows_keychain()
+            if legacy is not None:
+                try:
+                    legacy_raw = legacy.get_password(service, account)
+                except Exception:  # noqa: BLE001
+                    legacy_raw = None
+                if legacy_raw:
+                    raw = legacy_raw
+                    try:
+                        store.set_password(service, account, legacy_raw)
+                        legacy.delete_password(service, account)
+                    except Exception:  # noqa: BLE001
+                        pass
         if not raw:
             return None
         data = json.loads(raw)
@@ -357,14 +395,23 @@ def _write_record(connection_id: str, record: dict[str, Any]) -> None:
 
 
 def _delete_record(connection_id: str) -> None:
+    service = _service_name(connection_id)
+    account = _credential_account()
+    store = None
     try:
         store = _get_store()
-        service = _service_name(connection_id)
-        account = _credential_account()
         if store.get_password(service, account):
             store.delete_password(service, account)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to delete SIWC credentials from OS keychain: %s", type(exc).__name__)
+    if isinstance(store, _WindowsDpapiStore):
+        legacy = _legacy_windows_keychain()
+        if legacy is not None:
+            try:
+                if legacy.get_password(service, account):
+                    legacy.delete_password(service, account)
+            except Exception:  # noqa: BLE001
+                pass
     try:
         _connected_marker(connection_id).unlink(missing_ok=True)
     except OSError:
@@ -515,7 +562,7 @@ def verify_id_token(
 
     try:
         header = jose_jwt.get_unverified_header(id_token)
-    except JWTError:
+    except JOSEError:
         raise SIWCError("invalid_id_token", "ChatGPT identity token is malformed.") from None
 
     kid = header.get("kid")
@@ -539,7 +586,7 @@ def verify_id_token(
             issuer=doc["issuer"],
             options={"verify_at_hash": False},
         )
-    except JWTError:
+    except JOSEError:
         raise SIWCError("invalid_id_token", "ChatGPT identity could not be verified. Please sign in again.") from None
 
     sub = payload.get("sub")
@@ -1060,12 +1107,23 @@ def ensure_access_token(
         _write_record(connection_id, record)
 
         if isinstance(id_token, str) and id_token:
-            identity = verify_id_token(id_token, client_id, cfg=cfg)
-            if record.get("subject") and identity["subject"] != record["subject"]:
-                record.pop("pending_refresh", None)
-                _mark_needs_reauth(connection_id, record)
-                raise SIWCError("account_mismatch", "Refreshed ChatGPT identity did not match the connected account.")
-            record["account_label"] = identity["account_label"]
+            try:
+                identity = verify_id_token(id_token, client_id, cfg=cfg)
+            except SIWCError as exc:
+                if exc.retryable or exc.code in ("identity_verification_unavailable", "discovery_failed"):
+                    logger.warning(
+                        "SIWC JWKS verification temporarily unavailable during token refresh (%s); using freshly issued access token",
+                        exc.code,
+                    )
+                    identity = None
+                else:
+                    raise
+            if identity is not None:
+                if record.get("subject") and identity["subject"] != record["subject"]:
+                    record.pop("pending_refresh", None)
+                    _mark_needs_reauth(connection_id, record)
+                    raise SIWCError("account_mismatch", "Refreshed ChatGPT identity did not match the connected account.")
+                record["account_label"] = identity["account_label"]
 
         record.update(**tokens, status="connected")
         record.pop("pending_refresh", None)

@@ -111,7 +111,7 @@ def _apply_cue_translation(hook, entries, title, aligned):
 
 def _translate_hook_and_cues(language, hook, entries, warnings):
     """Translate by cue number. One retry within a bounded budget, then source text fills any gap."""
-    from backend.core.job_budget import JobDurationExceeded, clip_step_budget
+    from backend.core.job_budget import JobDurationExceeded, budget_expired, clip_step_budget
 
     payload = [{'n': index, 'text': entry.get('text', '')} for index, entry in enumerate(entries, start=1)]
     source_count = len(entries)
@@ -126,8 +126,15 @@ def _translate_hook_and_cues(language, hook, entries, warnings):
                     return _apply_cue_translation(hook, entries, title, aligned)
                 if best is None or len(aligned) >= len(best[1]):
                     best = (title, aligned, returned)
-    except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped, project_cancellation.ServiceRestarted, JobDurationExceeded):
+    except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped, project_cancellation.ServiceRestarted):
         raise
+    except JobDurationExceeded:
+        if budget_expired():
+            raise
+        logger.warning('subtitle translation step budget exceeded, keeping source captions')
+        if best is None:
+            warnings.append('部分字幕未能翻译，已保留原文')
+            return hook
     except Exception as error:  # noqa: BLE001 - keep rendering with source captions on transient LLM failure
         logger.warning('subtitle translation failed, keeping source captions: %s', type(error).__name__)
         if best is None:
@@ -220,21 +227,88 @@ def _decoded_video_seconds(path, fps, expected) -> float:
 
 def _replace_output(src: Path, dst: Path) -> None:
     """Retry atomic output promotion briefly when Windows Defender/Explorer locks a fresh mp4."""
-    import time
-    delays = (0.05, 0.1, 0.2, 0.4, 0.8)
-    for attempt in range(len(delays) + 1):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError as error:
-            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == len(delays):
-                raise
-            time.sleep(delays[attempt])
+    from backend.services.output_branding import replace_file_with_retry
+    replace_file_with_retry(src, dst)
+
+
+def _source_duration_for_render(video: Path, info: dict) -> float:
+    duration = float(info.get('duration') or 0)
+    if duration > 0:
+        return duration
+    try:
+        from backend.services.studio import preflight
+        probed = preflight.probe_from_info(video, info)
+        if probed.duration is not None and probed.duration > 0:
+            return float(probed.duration)
+    except Exception:  # noqa: BLE001
+        pass
+    return duration
+
+
+def _clamp_scenes_to_video_stream(draft: Draft, info: dict) -> Draft:
+    """Clamp scenes to the video stream end when audio/container outruns video frames."""
+    try:
+        video_dur = float(info.get('video_duration') or 0)
+    except (TypeError, ValueError):
+        return draft
+    if not (math.isfinite(video_dur) and video_dur > 0):
+        return draft
+    if all(scene.end <= video_dur for scene in draft.scenes):
+        return draft
+    clamped = []
+    for scene in draft.scenes:
+        if scene.end <= video_dur:
+            clamped.append(scene)
+        elif scene.start < video_dur - 0.1:
+            clamped.append(scene.model_copy(update={'end': round(video_dur, 3)}))
+    if not clamped:
+        return draft
+    return draft.model_copy(update={'scenes': clamped})
+
+
+_VALID_MOTION_SKINS = ('kinetic_frameless', 'warm_paper_collage', 'swiss_editorial')
+
+
+def _project_motion_prefs(project_id: str) -> tuple[str, str]:
+    """Read (workflow_mode, motion_skin) from Studio store generation snapshot, falling back to SQLite Project config."""
+    workflow_mode = 'clip'
+    motion_skin = 'kinetic_frameless'
+    try:
+        from backend.services.studio import store as _studio_store
+
+        state = _studio_store.read(project_id) or {}
+        gen = state.get('generation') or {}
+        raw_mode = gen.get('workflow_mode')
+        raw_skin = gen.get('motion_skin')
+        if raw_mode in ('clip', 'auto_edit'):
+            workflow_mode = raw_mode
+        if raw_skin in _VALID_MOTION_SKINS:
+            motion_skin = raw_skin
+            return workflow_mode, motion_skin
+    except Exception:
+        pass
+    try:
+        from backend.core.database import SessionLocal
+        from backend.models.project import Project
+
+        with SessionLocal() as db:
+            proj = db.query(Project).filter(Project.id == project_id).first()
+            smart = ((getattr(proj, 'processing_config', None) or {}).get('smart_import') or {})
+            raw_mode = smart.get('workflow_mode')
+            raw_skin = smart.get('motion_skin')
+            if raw_mode in ('clip', 'auto_edit'):
+                workflow_mode = raw_mode
+            if raw_skin in _VALID_MOTION_SKINS:
+                motion_skin = raw_skin
+    except Exception:
+        pass
+    return workflow_mode, motion_skin
 
 
 def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_outro=False, html_template=None, html_fallback=None, features=None, safe_area='xiaohongshu', requested_template=None):
     info = _probe(video)
-    validate_scenes(draft.scenes, info.get('duration', 0))
+    draft = _clamp_scenes_to_video_stream(draft, info)
+    validate_scenes(draft.scenes, _source_duration_for_render(Path(video), info))
     source_w, source_h = info.get('width'), info.get('height')
     # FFmpeg auto-rotates before applying the layout filter.
     if info.get('rotation', 0) % 180 == 90:
@@ -274,6 +348,18 @@ def render_draft(project_id, video, draft: Draft, job_id, progress, *, brand_out
         )
 
 
+def _canvas_matches_frame(spec, width: int, height: int) -> bool:
+    """Whether an HTML template's declared canvas aspects cover the rendered (width, height)."""
+    aspects = set(getattr(getattr(spec, 'canvas', None), 'aspects', ()) or ())
+    if not aspects:
+        return True
+    if height > width:
+        return 'portrait' in aspects
+    if width > height:
+        return 'landscape' in aspects
+    return 'square' in aspects
+
+
 def _encode_draft(
     project_id, video, draft, job_id, progress, info, w, h, warnings, keep_audio,
     entries, hook, font, *, brand_outro, html_template, html_fallback, features, safe_area,
@@ -292,65 +378,78 @@ def _encode_draft(
         from backend.services.studio.templates.registry import TemplateRegistryError, get
         try:
             overlay_spec = get(html_template)
-            overlay_grade = overlay_spec.base.grade or ''
-            overlay_packaging = draft.packaging
-            if overlay_packaging is None:
-                # Standalone drafts already translated these rows for the editor's language.
-                # Feed those same timed captions to HTML. Keep the classic fallback intact.
-                from backend.services.studio.packaging import draft_lines
-                overlay_packaging = {
-                    'captions_enabled': draft.subtitles, 'audience_language': draft.language,
-                    'cues': draft_lines(entries, [scene.model_dump() for scene in draft.scenes]),
-                }
-            effective_cp_overrides = draft.creator_pack
-            if overlay_spec and overlay_spec.base.creator_pack is not None:
-                from backend.services.studio import creator_pack as cp_mod
-                cp_spec = overlay_spec.base.creator_pack
-                pack = cp_mod.load_pack(template_registry.resolve_dir(html_template))
-                clip_start = min((s.start for s in draft.scenes), default=0.0)
-                clip_end = max((s.end for s in draft.scenes), default=0.0)
-                effective_cp_overrides = cp_mod.resolve_auto_camera_overrides(
-                    draft.creator_pack,
-                    video,
-                    layout_id=cp_spec.default_layout,
-                    start=clip_start,
-                    end=clip_end if clip_end > clip_start else None,
-                    pack=pack,
+            if packaging_html.templates_requested(features) and not _canvas_matches_frame(overlay_spec, w, h):
+                overlay_spec = None
+                overlay_job = packaging_html.OverlayJob(
+                    None, 'classic', False, 'aspect_mismatch', 'none', 'skipped',
+                    requested_template=html_template,
                 )
-            overlay_job = packaging_html.prepare_overlay(
-                project_id, html_template, overlay_packaging,
-                sum(audio.scene_duration(scene) for scene in draft.scenes),
-                features=features, safe_area=safe_area, scenes=draft.scenes,
-                creator_pack_overrides=effective_cp_overrides,
-            )
-            if (
-                overlay_job
-                and overlay_job.path
-                and overlay_spec
-                and overlay_spec.base.subject_layer
-                and overlay_spec.overlay.back_entry
-            ):
-                from backend.services.studio import subject_matte
-                if subject_matte.ensure_ready():
-                    back_job = packaging_html.prepare_overlay(
-                        project_id, html_template, overlay_packaging,
-                        sum(audio.scene_duration(scene) for scene in draft.scenes),
-                        features=features, safe_area=safe_area, scenes=draft.scenes,
-                        creator_pack_overrides=effective_cp_overrides,
-                        entry=overlay_spec.overlay.back_entry,
+            else:
+                overlay_grade = overlay_spec.base.grade or ''
+                overlay_packaging = draft.packaging
+                if overlay_packaging is None:
+                    # Standalone drafts already translated these rows for the editor's language.
+                    # Feed those same timed captions to HTML. Keep the classic fallback intact.
+                    from backend.services.studio.packaging import draft_lines
+                    overlay_packaging = {
+                        'captions_enabled': draft.subtitles, 'audience_language': draft.language,
+                        'cues': draft_lines(entries, [scene.model_dump() for scene in draft.scenes]),
+                    }
+                effective_cp_overrides = draft.creator_pack
+                if overlay_spec and overlay_spec.base.creator_pack is not None:
+                    from backend.services.studio import creator_pack as cp_mod
+                    cp_spec = overlay_spec.base.creator_pack
+                    pack = cp_mod.load_pack(template_registry.resolve_dir(html_template))
+                    clip_start = min((s.start for s in draft.scenes), default=0.0)
+                    clip_end = max((s.end for s in draft.scenes), default=0.0)
+                    effective_cp_overrides = cp_mod.resolve_auto_camera_overrides(
+                        draft.creator_pack,
+                        video,
+                        layout_id=cp_spec.default_layout,
+                        start=clip_start,
+                        end=clip_end if clip_end > clip_start else None,
+                        pack=pack,
                     )
-                    if back_job and back_job.path:
-                        back_overlay_path = back_job.path
+                overlay_job = packaging_html.prepare_overlay(
+                    project_id, html_template, overlay_packaging,
+                    sum(audio.scene_duration(scene) for scene in draft.scenes),
+                    features=features, safe_area=safe_area, scenes=draft.scenes,
+                    creator_pack_overrides=effective_cp_overrides,
+                )
+                if (
+                    overlay_job
+                    and overlay_job.path
+                    and overlay_spec
+                    and overlay_spec.base.subject_layer
+                    and overlay_spec.overlay.back_entry
+                ):
+                    from backend.services.studio import subject_matte
+                    if subject_matte.ensure_ready():
+                        back_job = packaging_html.prepare_overlay(
+                            project_id, html_template, overlay_packaging,
+                            sum(audio.scene_duration(scene) for scene in draft.scenes),
+                            features=features, safe_area=safe_area, scenes=draft.scenes,
+                            creator_pack_overrides=effective_cp_overrides,
+                            entry=overlay_spec.overlay.back_entry,
+                        )
+                        if back_job and back_job.path:
+                            back_overlay_path = back_job.path
         except (project_cancellation.ProjectDeleted, project_cancellation.JobStopped):
             raise
-        except (TemplateRegistryError, OSError) as error:
+        except Exception as error:  # noqa: BLE001 - overlay capture/fill failure always degrades to classic
+            from backend.core.job_budget import JobDurationExceeded
+            if isinstance(error, JobDurationExceeded):
+                raise
             packaging_html.report_overlay_failure(error)
             overlay_job = packaging_html.OverlayJob(None, 'classic', True, 'capture', 'capture', 'downgraded', requested_template=html_template)
         overlay_path = overlay_job.path if overlay_job else None
-    elif html_fallback == 'rank':
-        from backend.services.studio.packaging_html import OverlayJob
+    elif html_fallback in ('rank', 'aspect_mismatch'):
+        from backend.services.studio import packaging_html
         requested = requested_template if template_registry.is_html_template(requested_template) else 'classic'
-        overlay_job = OverlayJob(None, 'classic', False, 'rank', 'none', 'skipped', requested_template=requested)
+        if html_fallback == 'aspect_mismatch' and not packaging_html.templates_requested(features):
+            overlay_job = packaging_html.OverlayJob(None, 'classic', False, 'flag_off', 'none', 'completed', requested_template=requested)
+        else:
+            overlay_job = packaging_html.OverlayJob(None, 'classic', False, html_fallback, 'none', 'skipped', requested_template=requested)
     out_dir = directory(project_id) / 'output' / 'studio'
     if not directory(project_id).is_dir():
         raise project_cancellation.ProjectDeleted(project_id)
@@ -359,7 +458,7 @@ def _encode_draft(
     partial = out_dir / f'{job_id}.part.mp4'
     ready = out_dir / f'{job_id}.ready.part.mp4'
     try:
-        with tempfile.TemporaryDirectory(prefix='ac-studio-render-') as temp:
+        with tempfile.TemporaryDirectory(prefix='ac-studio-render-', ignore_cleanup_errors=True) as temp:
             folder = Path(temp)
             offsets = _output_offsets(draft)
             clip_total = (offsets[-1] + audio.scene_duration(draft.scenes[-1])) if draft.scenes else 0.0
@@ -467,7 +566,12 @@ def _encode_draft(
                         elif packaged:
                             from backend.services.studio import packaging_render
                             ass_path = folder / f'{i}.ass'
-                            ass_path.write_text(packaging_render.scene_ass(draft.packaging, draft.scenes, i, layout=draft.layout), encoding='utf-8')
+                            ass_path.write_text(
+                                packaging_render.scene_ass(
+                                    draft.packaging, draft.scenes, i, layout=draft.layout, width=w, height=h,
+                                ),
+                                encoding='utf-8',
+                            )
                             built = packaging_render.scene_video_graph(draft, scene, i, ass_path, w, h)
                         else:
                             built = _build_filter(req, spec, srt if body else None, title if hook and i == 0 and draft.title_style == 'plain' else None, font, draft.subtitle_style)
@@ -566,6 +670,43 @@ def _encode_draft(
                             overlay_path = None
                             overlay_job = OverlayJob(None, 'classic', True, 'encode', 'encode', 'downgraded', requested_template=html_template or 'classic')
                             raise HtmlRetry()
+                        if proc.returncode and not scene_overlay and (packaged or bool(body) or artwork is not None or (hook and i == 0)):
+                            bare_req = req if draft.layout in ('crop', 'blur', 'fit', 'keep') else ExportRequest(project_id, draft.id, layout='fit')
+                            bare_built = _build_filter(bare_req, spec, None, None, None, draft.subtitle_style)
+                            bare_cmd = [get_ffmpeg_path(), '-v', 'error', *render_limits.input_args(), '-ss', str(scene.start), '-i', str(video)]
+                            if keep_audio:
+                                bare_cmd += ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000']
+                            bare_cmd += ['-t', str(duration)]
+                            bare_graph = None
+                            if bare_built:
+                                bare_graph, bare_last = bare_built
+                                bare_graph = bare_graph.replace(f'[fg]scale={w}:-2[fg2]', f'[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[fg2]')
+                                if draft.layout == 'crop':
+                                    from backend.services.studio.framing import layout_filter
+                                    bare_graph = bare_graph.replace(f'[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}[base]', layout_filter(scene, draft.crop_x, w, h))
+                                bare_cmd += ['-map', f'[{bare_last}]']
+                            else:
+                                bare_cmd += ['-map', '0:v:0']
+                            if keep_audio:
+                                bare_graph = ';'.join(filter(None, [bare_graph, audio.cut_filters(1, duration)]))
+                                bare_cmd += ['-map', '[audioout]', '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2']
+                            else:
+                                bare_cmd += ['-an']
+                            if bare_graph:
+                                bare_cmd += ['-filter_complex', bare_graph]
+
+                            def build_bare(name, base=bare_cmd, clip_path=clip_path, pack_name=pack_name):
+                                return [*base, *video_encoder.packaging_h264_args(
+                                    w, h, visual=None, packaging=pack_name, name=name,
+                                ), '-r', '30', *render_limits.output_args(), '-y', str(clip_path)]
+
+                            logger.warning('Classic scene %d filter render failed; retrying without subtitle/title overlay', i)
+                            fallback_proc = video_encoder.run_with_fallback(build_bare, run)
+                            if fallback_proc.returncode == 0:
+                                proc = fallback_proc
+                                degrade_note = '字幕或标题滤镜渲染失败，已降级为纯净成片'
+                                if degrade_note not in warnings:
+                                    warnings.append(degrade_note)
                         if proc.returncode:
                             raise RuntimeError('渲染镜头失败：' + proc.stderr[-600:])
                         parts.append(clip_path)
@@ -617,6 +758,25 @@ def _encode_draft(
                 body_seconds = _decoded_video_seconds(partial, body_fps, sum(durations))
                 if body_seconds < sum(durations) - _tolerance(body_fps):
                     raise UserFacingError('渲染输出无效，请重新导出')
+            if features:
+                from backend.services.studio.motion_spec_v3 import motion_spec_v3_enabled
+                if motion_spec_v3_enabled(features) and draft.aspect == 'portrait':
+                    from backend.services.studio import motion_pipeline
+                    _workflow_mode, _skin = _project_motion_prefs(project_id)
+                    motion_entries = entries
+                    if not motion_entries:
+                        try:
+                            motion_entries = _load_srt_entries(project_id)
+                        except Exception:
+                            motion_entries = []
+                    motion_pipeline.enhance_rendered_clip(
+                        draft=draft,
+                        entries=motion_entries,
+                        rendered_path=partial,
+                        features=features,
+                        html_template=html_template,
+                        preferred_skin=_skin,
+                    )
             outro_report = {}
             outro_applied = append_outro(partial, ready, width=w, height=h, enabled=brand_outro, report=outro_report)
             if brand_outro and not outro_applied:
@@ -672,4 +832,3 @@ def _encode_draft(
                 leftover.unlink(missing_ok=True)
             except OSError:
                 pass
-        ready.unlink(missing_ok=True)

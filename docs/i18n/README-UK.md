@@ -62,14 +62,9 @@
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -356,6 +351,15 @@ docker compose up -d --build
     </td>
     <td>
       Дякуємо <strong>APIMart</strong> за спонсорську підтримку AutoClip! <strong>APIMart</strong> — це доступна API-платформа для генерації зображень і відео за допомогою ШІ: GPT-Image-2 від <strong>$0.006/зображення</strong> (<strong>160+</strong> зображень за долар). Один асинхронний API охоплює й зображення, і відео: надішліть завдання, отримайте ID та забирайте результати через опитування або callback. Обробляйте десятки тисяч зображень пакетами без тайм-аутів і перемикайте моделі без зміни коду. Оплата за фактом використання без щомісячної підписки — <a href="https://go.apimart.ai/tw-autoclip">зареєструйтеся тут</a>.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      Дякуємо <strong>SSY Cloud (胜算云)</strong> за спонсорство AutoClip! <strong>SSY Cloud</strong> — це універсальний AI-шлюз, сумісний з OpenAI: один API-ключ відкриває доступ до провідних мовних, візуальних, графічних і відеомоделей, а ендпоїнт уже налаштовано в AutoClip. Зареєструйтеся за цим <a href="https://www.shengsuanyun.com/?from=AutoClip">посиланням AutoClip</a>, щоб отримати <strong>¥5 безкоштовного кредиту</strong>.
     </td>
   </tr>
 </table>

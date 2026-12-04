@@ -27,15 +27,16 @@ import FeedbackDialog from '../components/FeedbackDialog'
 import DiagnosticsDialog from '../features/diagnostics/DiagnosticsDialog'
 import FailureHint from '../features/diagnostics/FailureHint'
 import { nextLiveFailure } from '../features/diagnostics/failureHintPolicy'
-import { Btn, Icon, parseTimecode, fmtDuration } from '../ui'
+import { Btn, Icon, Segmented, parseTimecode, fmtDuration } from '../ui'
 import { openExternalLink } from '../utils/externalLinks'
-import { flagAssigned } from '../analytics/flags'
+import { flagAssigned, useFlag } from '../analytics/flags'
 import { trackLegacyEntry } from '../analytics/studio'
 
 const ProjectDetailPage: React.FC = () => {
   useTranslation()
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
+  const workbenchOn = useFlag('studio_workbench_v2') === true
   const {
     currentProject,
     setCurrentProject,
@@ -377,7 +378,21 @@ const ProjectDetailPage: React.FC = () => {
             </div>
           </div>
           {isCompleted && (
-            <Btn onClick={() => navigate(`/project/${currentProject.id}/publish`)}>{t("发布记录")}</Btn>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '0 0 auto' }}>
+              {workbenchOn && (
+                <Segmented
+                  size="sm"
+                  ariaLabel={t('studio.workbench.view_switch')}
+                  value="overview"
+                  options={[
+                    { value: 'overview', label: t('studio.workbench.view_overview') },
+                    { value: 'studio', label: t('studio.workbench.view_studio') },
+                  ]}
+                  onChange={value => { if (value === 'studio') navigate(`/project/${currentProject.id}/studio`) }}
+                />
+              )}
+              <Btn onClick={() => navigate(`/project/${currentProject.id}/publish`)}>{t("发布记录")}</Btn>
+            </div>
           )}
           {!isVisual && currentProject.status === 'pending' && (
             <Btn variant="cta" onClick={() => { trackLegacyEntry({ legacy_action: 'start_processing' }, flagAssigned('hide_legacy_entrypoints')); void handleStartProcessing() }} loading={statusLoading}>{t("开始处理")}</Btn>
@@ -399,19 +414,52 @@ const ProjectDetailPage: React.FC = () => {
       </div>}
       {liveFailure && <FailureHint active project={currentProject} />}
       {isCompleted || isVisual ? (
-        <StudioResults key={currentProject.id} project={currentProject} onCreateCollection={() => setShowCreateCollection(true)} onReload={loadProject}>
-          {sortedCollections.map(collection => <CollectionCard key={collection.id} collection={collection} clips={clips}
-            onView={handleViewCollection}
-            onEdit={() => createDraft(collection.clip_ids, collection.collection_title)}
-            onUpdate={(collectionId, updates) => updateCollection(currentProject.id, collectionId, updates)}
-            onGenerateVideo={async collectionId => { const c = collections.find(x => x.id === collectionId); if(c) await generateAndDownloadCollectionVideo(currentProject.id, collectionId, c.collection_title) }}
-            onDelete={handleDeleteCollection} />)}
-          {getSortedClips().map(clip => <ClipCard key={clip.id} clip={clip} projectId={currentProject.id}
-            onEdit={() => createDraft([clip.id], clip.generated_title || clip.title || t('新成片'))}
-            videoUrl={projectApi.getClipVideoUrl(currentProject.id, clip.id, clip.title || clip.generated_title)}
-            onDownload={clipId => projectApi.downloadVideo(currentProject.id, clipId)}
-            onClipUpdate={(clipId, updates) => setCurrentProject({...currentProject, clips: clips.map(c => c.id === clipId ? {...c, ...updates} : c)})} />)}
-        </StudioResults>
+        <StudioResults
+          key={currentProject.id}
+          project={currentProject}
+          onCreateCollection={() => setShowCreateCollection(true)}
+          onReload={loadProject}
+          renderClipList={workspace => (
+            <>
+              {sortedCollections.map(collection => <CollectionCard key={collection.id} collection={collection} clips={clips}
+                onView={handleViewCollection}
+                onEdit={() => createDraft(collection.clip_ids, collection.collection_title)}
+                onUpdate={(collectionId, updates) => updateCollection(currentProject.id, collectionId, updates)}
+                onGenerateVideo={async collectionId => { const c = collections.find(x => x.id === collectionId); if(c) await generateAndDownloadCollectionVideo(currentProject.id, collectionId, c.collection_title) }}
+                onDelete={handleDeleteCollection} />)}
+              {getSortedClips().map(clip => {
+                const clipTitle = clip.title || clip.generated_title || ''
+                const matchedDraft = [...workspace.drafts]
+                  .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+                  .find(d => d.scenes.some(sc => sc.label === clip.title) || (clipTitle && d.title === clipTitle))
+                const matchedJob = matchedDraft
+                  ? [...workspace.jobs]
+                    .filter(j => j.draft_id === matchedDraft.id && j.status === 'completed')
+                    .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))[0]
+                  : undefined
+                return (
+                  <ClipCard
+                    key={clip.id}
+                    clip={clip}
+                    projectId={currentProject.id}
+                    draft={matchedDraft}
+                    completedJob={matchedJob}
+                    onEdit={() => {
+                      if (matchedDraft) {
+                        navigate(`/project/${currentProject.id}/studio/${matchedDraft.id}${matchedJob ? `?export=${encodeURIComponent(matchedJob.job_id)}` : ''}`)
+                      } else {
+                        void createDraft([clip.id], clip.generated_title || clip.title || t('新成片'))
+                      }
+                    }}
+                    videoUrl={projectApi.getClipVideoUrl(currentProject.id, clip.id, clip.title || clip.generated_title)}
+                    onDownload={clipId => projectApi.downloadVideo(currentProject.id, clipId)}
+                    onClipUpdate={(clipId, updates) => setCurrentProject({...currentProject, clips: clips.map(c => c.id === clipId ? {...c, ...updates} : c)})}
+                  />
+                )
+              })}
+            </>
+          )}
+        />
       ) : isFailed && shownSubtitleKind ? (
         <SubtitleFailureEmpty
           kind={shownSubtitleKind}

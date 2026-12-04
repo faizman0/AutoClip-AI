@@ -31,14 +31,9 @@ La app es gratis; los modelos cloud cobran por uso. Puedes ajustar el resultado 
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -305,7 +300,16 @@ Dentro de Docker, `localhost` es el contenedor. Usa una dirección del host alca
       ¡Gracias a <strong>APIMart</strong> por patrocinar este proyecto! <strong>APIMart</strong> es una plataforma de API de bajo coste para la generación de imágenes y vídeos con IA: GPT-Image-2 desde <strong>$0.006/image</strong>, más de <strong>160</strong> imágenes por dólar. Una sola API asíncrona cubre imagen y vídeo: envía una tarea, recibe un ID y obtén los resultados mediante polling o callback. Procesa decenas de miles de imágenes por lotes sin tiempos de espera y cambia de modelo sin modificar el código. Pago por uso, sin cuota mensual — <a href="https://go.apimart.ai/tw-autoclip">regístrate aquí</a> para empezar.
     </td>
   </tr>
-  </table>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      ¡Gracias a <strong>SSY Cloud (胜算云)</strong> por patrocinar AutoClip! <strong>SSY Cloud</strong> es una pasarela todo en uno compatible con OpenAI: una sola clave API da acceso a los principales modelos de lenguaje, visión, imagen y video, con el endpoint preconfigurado en AutoClip. Regístrate con este <a href="https://www.shengsuanyun.com/?from=AutoClip">enlace de AutoClip</a> para recibir <strong>¥5 de crédito gratis</strong>.
+    </td>
+  </tr>
+</table>
 
 ## Preguntas frecuentes
 
