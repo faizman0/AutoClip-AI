@@ -898,8 +898,9 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
     config = project.processing_config or {}
     prefs = ImportOptions.model_validate(config['smart_import']) if 'smart_import' in config else ImportOptions.model_validate(Preferences.model_validate(config.get('creative', {})).model_dump())
     url = None
+    video = None
     try:
-        jobs.source(project_id)
+        video = jobs.source(project_id)
     except FileNotFoundError:
         url = (project.project_metadata or {}).get('source_url')
         if not url:
@@ -1369,6 +1370,13 @@ def _variant_template_supports_aspect(template_kwargs: dict, aspect: str) -> boo
     except Exception:
         return True
     return not aspects or aspect in aspects
+
+
+@router.post('/{project_id}/cancel')
+def cancel_studio_project(project_id: str, db: Session = Depends(get_db)):
+    """Stop active analysis/generation/render work for a project without deleting finished exports (#838)."""
+    project_or_404(project_id, db)
+    return call(jobs.cancel_project, project_id)
 
 
 @router.post('/{project_id}/drafts/{draft_id}/export')
