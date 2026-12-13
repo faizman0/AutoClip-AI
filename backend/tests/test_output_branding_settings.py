@@ -12,12 +12,12 @@ from backend.services.studio.models import Draft, Scene
 from backend.tests.test_studio import client, root, source  # noqa: F401 - shared API fixtures
 
 
-def test_settings_api_defaults_to_on_and_persists_off():
+def test_settings_api_defaults_to_off_and_persists_off():
     from backend.api.v1.settings import router
     app = FastAPI()
     app.include_router(router)
     with TestClient(app) as api:
-        assert api.get('/settings/output-branding').json() == {'enabled': True}
+        assert api.get('/settings/output-branding').json() == {'enabled': False}
         assert api.put('/settings/output-branding', json={'enabled': False}).json() == {'enabled': False}
         assert api.get('/settings/output-branding').json() == {'enabled': False}
         assert api.put('/settings/output-branding', json={'enabled': 'true'}).status_code == 422
@@ -35,28 +35,29 @@ def test_automatic_render_obeys_the_saved_switch(root, monkeypatch, enabled):
     assert submitted[0][1].get('brand_outro', False) is enabled
 
 
-def test_unreadable_branding_file_stays_on_and_logs_once(caplog, root, monkeypatch):
+def test_unreadable_branding_file_stays_off_and_logs_once(caplog, root, monkeypatch):
     path = output_branding.settings_path()
     output_branding._unreadable_logged = False
     path.write_text('{', encoding='utf-8')
     with caplog.at_level(logging.WARNING, logger='backend.services.output_branding'):
-        assert output_branding.load_settings().enabled is True
-        assert output_branding.load_settings().enabled is True
+        assert output_branding.load_settings().enabled is False
+        assert output_branding.load_settings().enabled is False
         path.write_text('{"enabled":"yes"}', encoding='utf-8')
-        assert output_branding.load_settings().enabled is True
+        assert output_branding.load_settings().enabled is False
     assert [record.message for record in caplog.records if record.name == 'backend.services.output_branding'] == [
-        'output-branding.json is unreadable; outro stays on',
+        'output-branding.json is unreadable; outro stays off',
     ]
     submitted = []
     monkeypatch.setattr(jobs, 'render_executor', SimpleNamespace(submit=lambda *args, **kwargs: submitted.append((args, kwargs))))
     draft = Draft(id='d', title='x', scenes=[Scene(id='s', start=0, end=1)], subtitles=False)
     job = jobs.export('p1', draft, brand_outro=True)
-    assert job['brand_outro'] is True
+    assert job['brand_outro'] is False
     path.write_text('{"enabled":false}', encoding='utf-8')
     assert output_branding.load_settings().enabled is False
 
 
 def test_a_different_outro_setting_cannot_reuse_the_other_active_render(root, monkeypatch):
+    output_branding.save_settings(output_branding.BrandingSettings(enabled=True))
     monkeypatch.setattr(jobs, 'render_executor', SimpleNamespace(submit=lambda *_args, **_kwargs: None))
     draft = Draft(id='d', title='x', scenes=[Scene(id='s', start=0, end=1)], subtitles=False)
     plain = jobs.export('p1', draft, brand_outro=False)

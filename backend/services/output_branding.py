@@ -57,7 +57,7 @@ def _warn_unreadable() -> None:
     if _unreadable_logged:
         return
     _unreadable_logged = True
-    logger.warning('output-branding.json is unreadable; outro stays on')
+    logger.warning('output-branding.json is unreadable; outro stays off')
 
 
 def save_settings(settings: BrandingSettings) -> BrandingSettings:
