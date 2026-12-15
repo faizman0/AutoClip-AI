@@ -103,6 +103,7 @@ def process_video_pipeline(
     clips_only: bool = False,
     platform_min_sec: Optional[float] = None,
     platform_min_label: str = "",
+    target_duration_sec: Optional[float] = None,
     resume: bool = True,
     fresh: bool = False,
     *,
@@ -188,6 +189,8 @@ def process_video_pipeline(
             if platform_min_sec:
                 call["platform_min_sec"] = platform_min_sec
                 call["platform_min_label"] = platform_min_label
+            if target_duration_sec:
+                call["target_duration_sec"] = target_duration_sec
             try:
                 params = inspect.signature(
                     pipeline_adapter.process_project_sync

@@ -162,3 +162,49 @@ def test_to_srt_time_carries_into_minutes_and_hours():
     assert to_srt_time(-1) == "00:00:00,000"
     for sec in (0.0, 1.25, 59.5, 61.001, 3599.999, 7384.12):
         assert to_seconds(to_srt_time(sec)) == round(sec, 3)
+
+
+def test_explicit_target_duration_caps_clips():
+    """Regression: choosing ~30s/~60s in the import form produced 1-2 minute
+    clips because the target never reached clip selection. The deterministic
+    gate must trim to the target cap (target + max(3s, 10%)) at cue bounds."""
+    from backend.pipeline.quality import enforce_target_duration, profile_for_target
+
+    cues = [_cue(i, i + 2, f"Sentence {i}.") for i in range(0, 300, 2)]
+
+    def clip(start, end, cid):
+        return {"id": cid, "outline": cid, "start_time": to_srt_time(start),
+                "end_time": to_srt_time(end),
+                "start_time_seconds": float(start), "end_time_seconds": float(end)}
+
+    out, report = enforce_target_duration([clip(0, 120, "a")], cues, 30)
+    assert to_seconds(out[0]["end_time"]) - to_seconds(out[0]["start_time"]) <= 33
+    assert out[0]["id"] == "a" and out[0]["end_time_seconds"] <= 33
+    assert report["trimmed"] == 1
+
+    out, _ = enforce_target_duration([clip(0, 120, "a"), clip(130, 190, "b")], cues, 60)
+    durations = [to_seconds(c["end_time"]) - to_seconds(c["start_time"]) for c in out]
+    assert durations[0] <= 66 and durations[1] == 60
+
+    profile = profile_for_target(3600, 30)
+    assert profile.max_clip_sec == 33 and profile.target_clip_sec == (18, 30)
+    assert profile.min_clip_sec == 12  # never the 45/60/90s tier floors that pad clips back up
+    assert profile_for_target(3600, 60).max_clip_sec == 66
+
+    # A long-form platform minimum exempts exactly one clip, not all of them.
+    out, _ = enforce_target_duration(
+        [clip(0, 120, "a"), clip(130, 230, "b")], cues, 30, platform_min_sec=90)
+    durations = [to_seconds(c["end_time"]) - to_seconds(c["start_time"]) for c in out]
+    assert max(durations) >= 90 and min(durations) <= 33
+
+
+def test_editorial_envelope_and_prompt_follow_explicit_target():
+    from backend.pipeline.editorial_v2.contracts import envelope_for_genre
+    from backend.pipeline.editorial_v2.prompts import build_discovery_prompt
+
+    envelope = envelope_for_genre("interview_qa", 3600, target_duration_sec=30)
+    assert envelope.safety_max_sec == 33 and envelope.sweet_spot_sec == (18, 30)
+    prompt = build_discovery_prompt("interview_qa", envelope, count_lo=2, count_hi=4)
+    assert "目标时长" in prompt and "30" in prompt
+    # Without an explicit target the genre envelope is unchanged.
+    assert envelope_for_genre("interview_qa", 3600).safety_max_sec == 480

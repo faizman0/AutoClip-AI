@@ -53,6 +53,18 @@ _GENRE_COMPACT_HINTS: dict[GenreKind, str] = {
 }
 
 
+def format_target_rule(target_duration_sec: float | None) -> str:
+    """Explicit user target overrides the preserve-long-stories guidance."""
+    if not target_duration_sec or target_duration_sec <= 0:
+        return ""
+    target = int(round(target_duration_sec))
+    return (
+        f"用户目标时长（最高优先级，覆盖上文 3–5 分钟完整保留规则）：每条片段约 {target} 秒，"
+        f"必须在约 {target} 秒内完成完整闭环；宁可选更短的完整观点/问答，"
+        "也不要选需要数分钟才能讲透的故事，更不要把片段拉长到 1 分钟以上凑完整。\n"
+    )
+
+
 def format_platform_rule(platform_min_sec: float | None, platform_min_label: str = "") -> str:
     """Return a one-line long-platform rule, or empty string when not requested."""
     if not platform_min_sec or platform_min_sec <= 0:
@@ -170,7 +182,7 @@ def build_discovery_prompt(
         safety_max_sec=int(round(envelope.safety_max_sec)),
         count_lo=max(1, int(count_lo)),
         count_hi=max(max(1, int(count_lo)), int(count_hi)),
-        platform_rule=format_platform_rule(platform_min_sec, platform_min_label),
+        platform_rule=format_target_rule(envelope.target_duration_sec) + format_platform_rule(platform_min_sec, platform_min_label),
     )
 
 
@@ -192,7 +204,7 @@ def build_compact_discovery_prompt(
         safety_max_sec=int(round(envelope.safety_max_sec)),
         count_lo=max(1, int(count_lo)),
         count_hi=max(max(1, int(count_lo)), int(count_hi)),
-        platform_rule=format_platform_rule(platform_min_sec, platform_min_label),
+        platform_rule=format_target_rule(envelope.target_duration_sec) + format_platform_rule(platform_min_sec, platform_min_label),
     )
 
 

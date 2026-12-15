@@ -159,6 +159,7 @@ class GenreEnvelope:
     sweet_spot_sec: tuple[float, float]
     safety_max_sec: float
     topics_hint: tuple[int, int] = (4, 12)
+    target_duration_sec: float | None = None
 
     @property
     def hard_min_sec(self) -> float:
@@ -172,7 +173,7 @@ class GenreEnvelope:
         return data
 
 
-def envelope_for_genre(genre: GenreKind, total_sec: float) -> GenreEnvelope:
+def envelope_for_genre(genre: GenreKind, total_sec: float, target_duration_sec: float | None = None) -> GenreEnvelope:
     """Return the soft-elastic ``GenreEnvelope`` for ``genre`` and ``total_sec``.
 
     Policy:
@@ -198,6 +199,21 @@ def envelope_for_genre(genre: GenreKind, total_sec: float) -> GenreEnvelope:
         topics_hint = (6, 18)
     else:
         topics_hint = (8, 24)
+
+    if target_duration_sec and float(target_duration_sec) > 0:
+        # Explicit user target ("about 30s/60s") overrides the genre envelope:
+        # discovery, closure trimming and prompt guidance all follow it.
+        from backend.pipeline.quality import target_duration_cap
+
+        target = float(target_duration_sec)
+        return GenreEnvelope(
+            genre=genre,
+            soft_min_sec=min(soft_min, max(5.0, target * 0.4)),
+            sweet_spot_sec=(round(target * 0.6, 1), target),
+            safety_max_sec=target_duration_cap(target),
+            topics_hint=topics_hint,
+            target_duration_sec=target,
+        )
 
     return GenreEnvelope(
         genre=genre,

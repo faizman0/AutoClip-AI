@@ -22,7 +22,23 @@ class ContentRunError(AttributedError, RuntimeError):
     """an uncoded content pipeline failure rebuilt across apply.get, with its snapshot."""
 
 
-def run_content(project_id, video, platform_min_sec=None, platform_min_label='', *, resume=True, fresh=False):
+def _explicit_target_duration(plan):
+    """User-chosen per-clip target seconds, or None for AI matching.
+
+    ``plan['preferences']['duration']`` always carries a value (AI/default
+    30s), so only ``overrides`` — populated from the import form and from an
+    explicit confirmation choice — proves the user actually picked a target.
+    Enforcing the default would cap every AI-matched project at ~30s.
+    """
+    try:
+        value = float((plan.get('overrides') or {}).get('duration'))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return value if 10 <= value <= 120 else None
+
+
+def run_content(project_id, video, platform_min_sec=None, platform_min_label='', *, resume=True, fresh=False,
+                target_duration_sec=None):
     """Run the existing content pipeline in this worker, without a second broker queue.
 
     `platform_min_sec` is forwarded only when a long-form platform was requested, so callers
@@ -49,6 +65,8 @@ def run_content(project_id, video, platform_min_sec=None, platform_min_label='',
     if platform_min_sec:
         kwargs['platform_min_sec'] = platform_min_sec
         kwargs['platform_min_label'] = platform_min_label
+    if target_duration_sec:
+        kwargs['target_duration_sec'] = target_duration_sec
     from backend.core.job_budget import bind_clip_job, unbind_clip_job
     token = bind_clip_job()
     try:
@@ -371,7 +389,13 @@ def _salvage_srt_local_quick_cut_drafts(
         rows = TextProcessor.parse_srt(srt_candidate)
         if not rows:
             return []
-        fallback_clips = local_fallback_slicer.slice_locally(rows, video_path=Path(video))
+        target = _explicit_target_duration(plan)
+        profile = None
+        if target:
+            from backend.pipeline.quality import profile_for_target, profile_from_srt
+
+            profile = profile_for_target(profile_from_srt(rows).total_sec, target)
+        fallback_clips = local_fallback_slicer.slice_locally(rows, video_path=Path(video), profile=profile)
         if not fallback_clips:
             return []
         drafts = _j._drafts_from_content_clips(
@@ -382,6 +406,7 @@ def _salvage_srt_local_quick_cut_drafts(
             window=(plan.get('overrides') or {}).get('source_window'),
             origin='auto-content',
             include_score=True,
+            **({'target_duration_sec': target} if target else {}),
         )
         if drafts:
             logger.warning(
@@ -442,6 +467,7 @@ def _drafts_from_content_clips(
     *,
     origin='auto-content',
     include_score=True,
+    target_duration_sec=None,
 ):
     _j = jobs_facade()
     from backend.utils.text_processor import TextProcessor
@@ -504,6 +530,12 @@ def _drafts_from_content_clips(
             end = min(end, win_end)
             if end <= start:
                 continue
+        if target_duration_sec:
+            # Boundary polishing above may re-extend a clip past the explicit
+            # target; the cap is the final word at draft creation.
+            from backend.pipeline.quality import target_duration_cap
+
+            end = min(end, start + target_duration_cap(float(target_duration_sec)))
         try:
             scene = Scene(
                 id=uuid.uuid4().hex,
@@ -666,6 +698,8 @@ def _content_drafts(project_id, plan, video, platforms=()):
         logger.warning('Auto Edit v1 branch degraded to classic clip route on %s: %s', project_id, exc)
     route = plan.get('recommended_analysis', 'subtitle')
     prefs = Preferences.model_validate(plan['preferences'])
+    target = _explicit_target_duration(plan)
+    target_kwargs = {'target_duration_sec': target} if target else {}
     if route == 'subtitle' or prefs.goal == 'content':
         from backend.services.platform_strategy import long_form_minimum
         from backend.services.studio.planning import VISUAL_MAX_SOURCE_SEC
@@ -697,7 +731,7 @@ def _content_drafts(project_id, plan, video, platforms=()):
                 prefs = prefs.model_copy(update={'goal': 'highlight'})
         if route == 'subtitle' or prefs.goal == 'content':
           try:
-            clips = _j.run_content(project_id, video, min_sec, label) if min_sec else _j.run_content(project_id, video)
+            clips = _j.run_content(project_id, video, min_sec, label, **target_kwargs) if min_sec else _j.run_content(project_id, video, **target_kwargs)
           except ContentPipelineFailure as error:
             if _should_rescue_subtitle_analyze_with_local_quick_cut(error):
                 source_duration = float(_j.intelligence._probe(video).get('duration') or 0)
@@ -729,6 +763,7 @@ def _content_drafts(project_id, plan, video, platforms=()):
                 window=(plan.get('overrides') or {}).get('source_window'),
                 origin='auto-content',
                 include_score=True,
+                **target_kwargs,
             )
             if not drafts:
                 # Wave 2 (99% SR): when usable subtitles exist on disk, salvage deterministic
@@ -789,7 +824,7 @@ def _content_drafts(project_id, plan, video, platforms=()):
             )
             from backend.services.platform_strategy import long_form_minimum
             min_sec, label = long_form_minimum(platforms)
-            clips = _j.run_content(project_id, video, min_sec, label) if min_sec else _j.run_content(project_id, video)
+            clips = _j.run_content(project_id, video, min_sec, label, **target_kwargs) if min_sec else _j.run_content(project_id, video, **target_kwargs)
             source_duration = float(_j.intelligence._probe(video).get('duration') or 0)
             fallback_drafts = _j._drafts_from_content_clips(
                 project_id,
@@ -799,6 +834,7 @@ def _content_drafts(project_id, plan, video, platforms=()):
                 window=(plan.get('overrides') or {}).get('source_window'),
                 origin='auto-content',
                 include_score=True,
+                **target_kwargs,
             )
             if fallback_drafts:
                 plan['degrade_reason'] = 'visual_production_subtitle_fallback'

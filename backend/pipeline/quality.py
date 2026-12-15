@@ -149,6 +149,101 @@ def profile_from_srt(srt_entries: Sequence[Dict[str, Any]]) -> DurationProfile:
     return profile_for(total)
 
 
+def target_duration_cap(target_duration_sec: float) -> float:
+    """Hard ceiling for an explicit per-clip target ("about 30s" in the UI).
+
+    A small tolerance lets a clip land on a clean sentence ending, but an
+    explicit 30s/60s choice must never produce a 1-2 minute clip.
+    """
+    target = float(target_duration_sec)
+    return target + max(3.0, target * 0.1)
+
+
+def profile_for_target(total_sec: float, target_duration_sec: float) -> DurationProfile:
+    """Duration profile honouring an explicit user target instead of source-length tiers."""
+    import dataclasses
+
+    target = float(target_duration_sec)
+    base = profile_for(total_sec)
+    return dataclasses.replace(
+        base,
+        tier="target",
+        min_clip_sec=max(5.0, target * 0.4),
+        target_clip_sec=(round(target * 0.6, 1), target),
+        max_clip_sec=target_duration_cap(target),
+    )
+
+
+def enforce_target_duration(
+    clips: Sequence[Dict[str, Any]],
+    srt_entries: Sequence[Dict[str, Any]],
+    target_duration_sec: float | None,
+    platform_min_sec: float | None = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Trim clips longer than an explicit target's cap at a cue boundary.
+
+    Deterministic last gate for every clip-producing path (editorial v2, v1,
+    legacy steps, local fallback, reused step4): upstream prompts guide the
+    model toward the target, this guarantees the result follows it. One clip
+    is exempt when a long-form platform explicitly requires a longer minimum.
+    Clips within the cap and all other fields are preserved untouched.
+    """
+    report: Dict[str, Any] = {"target_duration_sec": target_duration_sec, "trimmed": 0, "exempt": 0}
+    if not target_duration_sec or float(target_duration_sec) <= 0:
+        return [dict(c) for c in clips], report
+    cap = target_duration_cap(float(target_duration_sec))
+    report["cap_sec"] = cap
+    cues = _cues(srt_entries)
+
+    def _bounds(clip: Dict[str, Any]) -> Tuple[float, float] | None:
+        try:
+            start = float(clip["start_time_seconds"]) if clip.get("start_time_seconds") is not None else to_seconds(clip["start_time"])
+            end = float(clip["end_time_seconds"]) if clip.get("end_time_seconds") is not None else to_seconds(clip["end_time"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (start, end) if end > start else None
+
+    exempt_index = None
+    if platform_min_sec and float(platform_min_sec) > cap:
+        candidates = [
+            (bounds[1] - bounds[0], i)
+            for i, clip in enumerate(clips)
+            if (bounds := _bounds(clip)) and bounds[1] - bounds[0] >= float(platform_min_sec)
+        ]
+        if candidates:
+            exempt_index = max(candidates)[1]
+            report["exempt"] = 1
+
+    out: List[Dict[str, Any]] = []
+    for i, raw in enumerate(clips):
+        clip = dict(raw)
+        bounds = _bounds(clip)
+        if bounds is None or i == exempt_index or bounds[1] - bounds[0] <= cap:
+            out.append(clip)
+            continue
+        start, end = bounds
+        new_end = start + cap
+        if cues:
+            end_i = max((j for j, cue in enumerate(cues) if cue.start < end), default=-1)
+            if end_i >= 0:
+                trimmed_end, _ = _trim_to_max(start, end_i, cues, cap)
+                if start < trimmed_end <= start + cap:
+                    new_end = trimmed_end
+        clip["end_time"] = to_srt_time(new_end)
+        if clip.get("end_time_seconds") is not None:
+            clip["end_time_seconds"] = round(new_end, 3)
+        if clip.get("start_time_seconds") is not None:
+            clip["start_time_seconds"] = round(start, 3)
+        clip["duration_sec"] = round(new_end - start, 3)
+        refine = dict(clip.get("refine") or {})
+        refine["ops"] = [*(refine.get("ops") or []), "target_trim"]
+        refine.setdefault("original", {"start_time": raw.get("start_time"), "end_time": raw.get("end_time")})
+        clip["refine"] = refine
+        report["trimmed"] += 1
+        out.append(clip)
+    return out, report
+
+
 def save_profile(profile: DurationProfile, metadata_dir: Path) -> Path:
     path = Path(metadata_dir) / PROFILE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)

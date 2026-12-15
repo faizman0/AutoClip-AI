@@ -363,6 +363,13 @@ def confirm_project(project_id, body):
             exclude_none=True,
         )
         overrides = plan.setdefault('overrides', {})
+        # Record an explicit confirmation choice (or explicit return to AI
+        # matching) so production can tell a user target from the AI default
+        # that always populates preferences.duration.
+        if 'duration' in confirm_pref_updates:
+            overrides['duration'] = confirm_pref_updates['duration']
+        elif 'duration' in body.model_fields_set:
+            overrides.pop('duration', None)
         target_languages = getattr(body, 'target_languages', None)
         if target_languages:
             overrides['target_languages'] = list(target_languages)
@@ -507,6 +514,8 @@ def _produce_selected(project_id, plan, *, restore_source=None):
             _j._check_production_route(project_id, plan['confirmed_analysis'], plan['selected_goals'])
         video = _j.source(project_id)
         instruction = plan.get('overrides', {}).get('instruction', '')
+        _target = (plan.get('overrides') or {}).get('duration')
+        target_kwargs = {'target_duration_sec': float(_target)} if _target else {}
         for goal_idx, goal in enumerate(plan['selected_goals']):
             try:
                 prefs = _validate_goal_preferences(plan, goal)
@@ -543,7 +552,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                         raise subtitle_error
                     if subtitle_clips is None:
                         try:
-                            subtitle_clips = _j.run_content(project_id, video)
+                            subtitle_clips = _j.run_content(project_id, video, **target_kwargs)
                         except Exception as error:
                             subtitle_error = error
                             raise
@@ -559,6 +568,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                                 window=(plan.get('overrides') or {}).get('source_window'),
                                 origin='subtitle-content',
                                 include_score=False,
+                                **target_kwargs,
                             )
                             if drafts:
                                 _j.store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
@@ -613,6 +623,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             window=(plan.get('overrides') or {}).get('source_window'),
                             origin='subtitle-content',
                             include_score=False,
+                            **target_kwargs,
                         )
                     if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
                         for d in drafts:
@@ -636,7 +647,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             )
                             stage('画面分析异常，自动切回字幕分析')
                             if subtitle_clips is None:
-                                subtitle_clips = _j.run_content(project_id, video)
+                                subtitle_clips = _j.run_content(project_id, video, **target_kwargs)
                             visual_degraded_to_subtitle = True
                             source_duration = intelligence._probe(video).get('duration')
                             if goal == 'highlight':
@@ -658,6 +669,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                                     window=(plan.get('overrides') or {}).get('source_window'),
                                     origin='subtitle-content',
                                     include_score=False,
+                                    **target_kwargs,
                                 )
                             if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
                                 for d in drafts:

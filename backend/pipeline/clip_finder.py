@@ -32,7 +32,7 @@ from backend.core.llm_retry import backoff_seconds, classify_for_retry
 from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted, checkpoint
 
 from .quality import (
-    DurationProfile, SHORT_MIN_CLIP_SEC, profile_from_srt, refine_timeline,
+    DurationProfile, SHORT_MIN_CLIP_SEC, profile_for_target, profile_from_srt, refine_timeline,
     save_profile, save_report, select_clips, to_seconds, to_srt_time,
 )
 
@@ -418,7 +418,7 @@ def _wait_before_retry(seconds: float, stopped: threading.Event) -> None:
 
 def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, metadata_dir: Path | None = None,
                window: WindowSize | None = None, platform_min_sec: float | None = None,
-               platform_min_label: str = '') -> list[dict[str, Any]]:
+               platform_min_label: str = '', target_duration_sec: float | None = None) -> list[dict[str, Any]]:
     """Titled clips (legacy `step4_titles.json` shape) from one pass over the transcript.
 
     `window` defaults to `window_size()` (smaller windows for local models)."""
@@ -431,6 +431,8 @@ def find_clips(srt_entries: list[dict[str, Any]], call, *, threshold: float, met
         raise ClipFinderError('字幕为空')
     from backend.core.job_budget import adapt_clip_job_for_duration, touch_clip_job_progress
     profile = short_video_profile(profile_from_srt(srt_entries))
+    if target_duration_sec and float(target_duration_sec) > 0:
+        profile = profile_for_target(profile.total_sec, float(target_duration_sec))
     total = max(rows[-1]['end'] - rows[0]['start'], 1.0)
     adapt_clip_job_for_duration(total)
     window = window or window_size()
@@ -678,6 +680,7 @@ def find_editorial_clips(
     window: WindowSize | None = None,
     platform_min_sec: float | None = None,
     platform_min_label: str = '',
+    target_duration_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Thin compatibility shim forwarding to Editorial Clip Engine v2."""
     from .editorial_v2.engine import find_editorial_clips as _find_v2
@@ -691,6 +694,7 @@ def find_editorial_clips(
         window=window or window_size(),
         platform_min_sec=platform_min_sec,
         platform_min_label=platform_min_label,
+        target_duration_sec=target_duration_sec,
     )
 
 
@@ -704,6 +708,7 @@ def find_clips_with_fallback(
     window: WindowSize | None = None,
     platform_min_sec: float | None = None,
     platform_min_label: str = '',
+    target_duration_sec: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run Editorial Clip Engine v2 (default) or v1 (via ``AUTOCLIP_CLIP_ENGINE=v1``) with safe v2->v1 fallback.
 
@@ -721,6 +726,7 @@ def find_clips_with_fallback(
             window=window,
             platform_min_sec=platform_min_sec,
             platform_min_label=platform_min_label,
+            target_duration_sec=target_duration_sec,
         )
         return clips, {'clip_engine': 'v1', 'fallback_to_v1': False}
 
@@ -734,6 +740,7 @@ def find_clips_with_fallback(
             window=window,
             platform_min_sec=platform_min_sec,
             platform_min_label=platform_min_label,
+            target_duration_sec=target_duration_sec,
         )
         if clips:
             return clips, {'clip_engine': 'v2', 'fallback_to_v1': False}
@@ -749,5 +756,6 @@ def find_clips_with_fallback(
         window=window,
         platform_min_sec=platform_min_sec,
         platform_min_label=platform_min_label,
+        target_duration_sec=target_duration_sec,
     )
     return clips, {'clip_engine': 'v1', 'fallback_to_v1': True}

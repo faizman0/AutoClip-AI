@@ -444,6 +444,7 @@ class SimplePipelineAdapter:
         video_path: Path,
         metadata_dir: Path,
         platform_min_sec: float | None = None,
+        target_duration_sec: float | None = None,
     ) -> list[dict[str, Any]]:
         """Last-resort deterministic slicer when LLM output is repeatedly invalid/empty."""
         from backend.pipeline.local_fallback_slicer import slice_locally
@@ -452,9 +453,15 @@ class SimplePipelineAdapter:
         entries = TextProcessor.parse_srt(Path(srt_path))
         if not entries:
             return []
+        profile = None
+        if target_duration_sec and float(target_duration_sec) > 0:
+            from backend.pipeline.quality import profile_for_target, profile_from_srt
+
+            profile = profile_for_target(profile_from_srt(entries).total_sec, float(target_duration_sec))
         return slice_locally(
             entries,
             video_path=video_path if Path(video_path).is_file() else None,
+            profile=profile,
             platform_min_sec=platform_min_sec,
             metadata_dir=metadata_dir,
         )
@@ -490,6 +497,7 @@ class SimplePipelineAdapter:
         platform_min_sec=None,
         platform_min_label='',
         video_path=None,
+        target_duration_sec=None,
     ):
         """Titled clips from Editorial Clip Engine v2 (with v1 flag/fallback) over the whole transcript, or None to use legacy steps."""
         from backend.pipeline import clip_finder
@@ -511,6 +519,7 @@ class SimplePipelineAdapter:
                     window=clip_finder.window_size(),
                     platform_min_sec=platform_min_sec,
                     platform_min_label=platform_min_label,
+                    target_duration_sec=target_duration_sec,
                 )
             self._last_clip_engine_meta = dict(engine_meta)
             return clips
@@ -522,6 +531,7 @@ class SimplePipelineAdapter:
 
     async def process_project_sync(self, input_video_path: str, input_srt_path: str, clips_only: bool = False,
                                    platform_min_sec: float | None = None, platform_min_label: str = '',
+                                   target_duration_sec: float | None = None,
                                    *, resume: bool = True, fresh: bool = False) -> Dict[str, Any]:
         """
         同步处理项目 - 使用简化的进度系统
@@ -672,7 +682,8 @@ class SimplePipelineAdapter:
                 if start_step != 'done' or not reuse_steps:
                     try:
                         titled_clips = self._find_clips_in_one_pass(
-                            srt_path, metadata_dir, platform_min_sec, platform_min_label, video_path)
+                            srt_path, metadata_dir, platform_min_sec, platform_min_label, video_path,
+                            target_duration_sec=target_duration_sec)
                     except (ProjectDeleted, JobStopped, ServiceRestarted, JobDurationExceeded, PipelineFailure):
                         raise
                     except Exception as error:
@@ -770,6 +781,7 @@ class SimplePipelineAdapter:
                         Path(video_path),
                         metadata_dir,
                         platform_min_sec=platform_min_sec,
+                        target_duration_sec=target_duration_sec,
                     )
                     if not fallback_clips:
                         raise
@@ -783,6 +795,29 @@ class SimplePipelineAdapter:
                     pipeline_resume.write_stamp(metadata_dir, video=video_path, prompt_files=prompt_files)
                     emit_progress(self.project_id, "HIGHLIGHT", "AI 返回异常，已自动启用快速保底切片", subpercent=40)
             
+            if target_duration_sec and titled_clips:
+                # Deterministic gate: whichever path produced the clips (v2,
+                # v1, legacy steps, local fallback, reused step4), an explicit
+                # user target caps every clip. Persist so step6/DB sync and
+                # later reuse see the trimmed ranges, not the originals.
+                from backend.pipeline.quality import enforce_target_duration
+
+                entries = TextProcessor.parse_srt(Path(srt_path)) if srt_path and Path(srt_path).is_file() else []
+                titled_clips, target_report = enforce_target_duration(
+                    titled_clips, entries, float(target_duration_sec),
+                    platform_min_sec=platform_min_sec,
+                )
+                scored_clips = titled_clips
+                if target_report.get('trimmed'):
+                    logger.info(
+                        'Target duration %ss: trimmed %d clip(s) to <= %.0fs',
+                        target_duration_sec, target_report['trimmed'], target_report.get('cap_sec') or 0,
+                    )
+                    import json as _json
+
+                    (metadata_dir / 'step4_titles.json').write_text(
+                        _json.dumps(titled_clips, ensure_ascii=False, indent=2), encoding='utf-8')
+
             if clips_only:
                 collections, video_result = [], {}
                 emit_progress(self.project_id, "HIGHLIGHT", "片段定位完成", subpercent=100)
