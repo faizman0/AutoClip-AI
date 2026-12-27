@@ -520,11 +520,14 @@ def verify_and_close_candidates(
 
     surviving: list[tuple[AlignedCandidate, VerificationVerdict]] = []
     rejected_count = 0
+    quote_rejected_ids: set[int] = set()
 
     for aligned in ordered:
         verdict = cv._verify_candidate_deterministic(doc, aligned)
         if verdict.action == "reject":
             rejected_count += 1
+            if verdict.reason == "rejected_quote_not_in_range":
+                quote_rejected_ids.add(id(aligned))
             continue
         surviving.append((aligned, verdict))
 
@@ -615,7 +618,8 @@ def verify_and_close_candidates(
         top_k = max(1, min(max_clips or 5, 5))
         valid_soft = [
             a for a in ordered
-            if float(a.end_sec) > float(a.start_sec)
+            if id(a) not in quote_rejected_ids
+            and float(a.end_sec) > float(a.start_sec)
             and (float(a.end_sec) - float(a.start_sec)) >= 5.0
         ]
         if valid_soft:
@@ -700,6 +704,7 @@ def verify_and_close_candidates(
         "shifted_to_answer": shifted_to_answer,
         "rolled_back": rolled_back,
         "rejected": rejected_count,
+        "rejected_quote_not_in_range": len(quote_rejected_ids),
         "overlap_dropped": overlap_stats["overlap_dropped"],
         "overlap_shrunk": overlap_stats["overlap_shrunk"],
         "llm_batches": llm_batches,

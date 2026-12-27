@@ -568,6 +568,10 @@ def _produce_selected(project_id, plan, *, restore_source=None):
             _j._check_production_route(project_id, plan['confirmed_analysis'], plan['selected_goals'])
         video = _j.source(project_id)
         instruction = plan.get('overrides', {}).get('instruction', '')
+        from backend.pipeline.quality import explicit_target_duration_from_plan
+
+        _target = explicit_target_duration_from_plan(plan)
+        target_kwargs = {'target_duration_sec': _target} if _target else {}
         for goal_idx, goal in enumerate(plan['selected_goals']):
             try:
                 prefs = _validate_goal_preferences(plan, goal)
@@ -607,7 +611,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             from backend.services.studio.jobs_parts.content_analysis import (
                                 run_content_with_timeline_retry,
                             )
-                            subtitle_clips = run_content_with_timeline_retry(project_id, video)
+                            subtitle_clips = run_content_with_timeline_retry(project_id, video, **target_kwargs)
                         except Exception as error:
                             from backend.services.studio.jobs_parts.recovery_policy import (
                                 _salvage_srt_local_quick_cut_drafts,
@@ -651,6 +655,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                                 window=(plan.get('overrides') or {}).get('source_window'),
                                 origin='subtitle-content',
                                 include_score=False,
+                                **target_kwargs,
                             )
                         has_timed_clips = any(
                             isinstance(c, dict) and c.get('start_time') and c.get('end_time')
@@ -726,6 +731,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             window=(plan.get('overrides') or {}).get('source_window'),
                             origin='subtitle-content',
                             include_score=False,
+                            **target_kwargs,
                         )
                     if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
                         for d in drafts:
@@ -749,7 +755,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             )
                             stage('画面分析异常，自动切回字幕分析')
                             if subtitle_clips is None:
-                                subtitle_clips = _j.run_content(project_id, video)
+                                subtitle_clips = _j.run_content(project_id, video, **target_kwargs)
                             visual_degraded_to_subtitle = True
                             source_duration = intelligence._probe(video).get('duration')
                             if goal == 'highlight':
@@ -771,6 +777,7 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                                     window=(plan.get('overrides') or {}).get('source_window'),
                                     origin='subtitle-content',
                                     include_score=False,
+                                    **target_kwargs,
                                 )
                             if any(isinstance(c, dict) and c.get('fallback_origin') == 'local_quick_cut' for c in (subtitle_clips or ())):
                                 for d in drafts:
@@ -1149,6 +1156,13 @@ def _run_rescreen_clips(
         from backend.pipeline.quality import to_seconds
 
         meta_dir = _j.store.directory(project_id) / 'metadata'
+        from backend.pipeline.quality import (
+            enforce_target_duration,
+            explicit_target_duration_from_plan,
+        )
+
+        _plan = (_j.store.read(project_id) or {}).get('plan')
+        _target = explicit_target_duration_from_plan(_plan if isinstance(_plan, dict) else {})
         clips = find_editorial_clips(
             srt_entries,
             call=_j.intelligence.text_json,
@@ -1156,7 +1170,10 @@ def _run_rescreen_clips(
             metadata_dir=meta_dir,
             exclude_ranges=exclude_ranges,
             angle_hint=angle_hint,
+            **({'target_duration_sec': _target} if _target else {}),
         )
+        if _target and clips:
+            clips, _target_report = enforce_target_duration(clips, srt_entries, _target)
         if max_clips and max_clips > 0:
             clips = clips[: int(max_clips)]
 

@@ -282,6 +282,10 @@ def align_candidate(
     else:
         aligned_start = raw_start
         start_offset = 0
+        if normalize_for_quote_match(cand.start_quote):
+            # Non-empty quote not locatable near the claimed start: surface it
+            # instead of silently keeping the raw row (verifier rejects on it).
+            ops.append("start_quote_unmatched")
 
     # 2. Align end_quote
     e_lo = max(0, raw_end - radius)
@@ -300,6 +304,8 @@ def align_candidate(
     else:
         aligned_end = raw_end
         end_offset = None
+        if normalize_for_quote_match(cand.end_quote):
+            ops.append("end_quote_unmatched")
 
     # Guard against inverted alignment
     if aligned_start > aligned_end:
@@ -389,6 +395,9 @@ def align_candidate(
                         start_offset = 0
                         payoff_covered = True
                         ops.append("payoff_expanded_start")
+
+    if norm_payoff and not payoff_covered:
+        ops.append("payoff_quote_unmatched")
 
     start_sec = doc.rows[aligned_start].start
     end_sec = doc.rows[aligned_end].end

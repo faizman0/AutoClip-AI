@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from backend.pipeline.clip_finder import ClipFinderError
-from backend.pipeline.quality import profile_for, save_profile, save_report
+from backend.pipeline.quality import profile_for, profile_for_target, save_profile, save_report
 
 from .closure_verifier import verify_and_close_candidates
-from .contracts import AlignedCandidate, DiscourseDocument, EditorialRunReport
+from .contracts import AlignedCandidate, DiscourseDocument, EditorialRunReport, envelope_for_genre
 from .discourse_index import build_discourse_document
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ def find_editorial_clips(
     window: Any = None,
     platform_min_sec: float | None = None,
     platform_min_label: str = "",
+    target_duration_sec: float | None = None,
     verify_call: Callable[[str, dict[str, Any]], Any] | None = None,
     exclude_ranges: list[tuple[float, float]] | tuple[tuple[float, float], ...] | None = None,
     angle_hint: str = "",
@@ -79,6 +80,15 @@ def find_editorial_clips(
     """
     t0 = time.monotonic()
     doc = build_discourse_document(srt_entries, video_path=video_path)
+    if target_duration_sec and float(target_duration_sec) > 0:
+        import dataclasses
+
+        envelope = envelope_for_genre(doc.genre, doc.total_sec, target_duration_sec=float(target_duration_sec))
+        if platform_min_sec and float(platform_min_sec) > envelope.safety_max_sec:
+            # One long-form platform clip may exceed the target; the adapter
+            # gate exempts exactly that clip and trims the rest.
+            envelope = dataclasses.replace(envelope, safety_max_sec=float(platform_min_sec))
+        doc = dataclasses.replace(doc, envelope=envelope)
     index_elapsed = round(time.monotonic() - t0, 3)
 
     if not doc.rows:
@@ -115,7 +125,11 @@ def find_editorial_clips(
             aligned_candidates = fresh_candidates
     discovery_elapsed = round(time.monotonic() - t1, 3)
 
-    profile = profile_for(doc.total_sec)
+    profile = (
+        profile_for_target(doc.total_sec, float(target_duration_sec))
+        if target_duration_sec and float(target_duration_sec) > 0
+        else profile_for(doc.total_sec)
+    )
     max_clips = max(profile.max_clips, doc.envelope.topics_hint[1])
 
     t2 = time.monotonic()

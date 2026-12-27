@@ -47,6 +47,7 @@ def run_local_fallback_slicer(
     video_path: Path,
     metadata_dir: Path,
     platform_min_sec: float | None = None,
+    target_duration_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Last-resort deterministic slicer when LLM output is repeatedly invalid/empty."""
     from backend.pipeline.local_fallback_slicer import slice_locally
@@ -55,9 +56,15 @@ def run_local_fallback_slicer(
     entries = TextProcessor.parse_srt(Path(srt_path))
     if not entries:
         return []
+    profile = None
+    if target_duration_sec and float(target_duration_sec) > 0:
+        from backend.pipeline.quality import profile_for_target, profile_from_srt
+
+        profile = profile_for_target(profile_from_srt(entries).total_sec, float(target_duration_sec))
     return slice_locally(
         entries,
         video_path=video_path if Path(video_path).is_file() else None,
+        profile=profile,
         platform_min_sec=platform_min_sec,
         metadata_dir=metadata_dir,
     )

@@ -15,7 +15,28 @@ from ..discourse_rules import (
     is_intro_outro_monologue,
     is_question_clause,
     is_topic_pivot_opener,
+    normalize_for_quote_match,
 )
+from ..quote_aligner import MIN_FUZZY_COVERAGE
+
+
+def _quote_not_in_range_failures(aligned: AlignedCandidate) -> list[str]:
+    """Non-empty LLM quotes that could not be located inside the aligned range.
+
+    An empty quote is not evidence against the candidate (the model simply
+    supplied none); a non-empty quote with coverage below the aligner's fuzzy
+    threshold, or an uncovered payoff, means the thesis/quotes describe a
+    different segment than the timestamps and the candidate is untrustworthy.
+    """
+    cand = aligned.candidate
+    failures: list[str] = []
+    if normalize_for_quote_match(cand.start_quote) and aligned.start_quote_coverage < MIN_FUZZY_COVERAGE:
+        failures.append("start_quote_not_in_range")
+    if normalize_for_quote_match(cand.end_quote) and aligned.end_quote_coverage < MIN_FUZZY_COVERAGE:
+        failures.append("end_quote_not_in_range")
+    if normalize_for_quote_match(cand.payoff_quote) and not aligned.payoff_covered:
+        failures.append("payoff_quote_not_in_range")
+    return failures
 
 
 def _cv():
@@ -432,6 +453,28 @@ def _verify_candidate_deterministic(
     start_char_offset = aligned.start_char_offset
     end_char_offset = aligned.end_char_offset
     ops: list[str] = list(aligned.alignment_ops)
+
+    # 0. Quote grounding: reject candidates whose non-empty start/end/payoff
+    # quotes do not locate inside the aligned range. Deterministic rejects are
+    # never sent to the LLM verifier, so a keep_or_polish cannot resurrect them.
+    quote_failures = _quote_not_in_range_failures(aligned)
+    if quote_failures:
+        return VerificationVerdict(
+            action="reject",
+            start_row=start_row,
+            end_row=end_row,
+            start_sec=doc.rows[start_row].start,
+            end_sec=doc.rows[end_row].end,
+            thesis=cand.thesis,
+            payoff_quote=cand.payoff_quote,
+            start_quote=cand.start_quote,
+            end_quote=cand.end_quote,
+            standalone_score=cand.standalone_score,
+            has_substantive_answer=False,
+            reason="rejected_quote_not_in_range",
+            ops=tuple(ops + ["reject_quote_not_in_range", *quote_failures]),
+            verified_by="deterministic",
+        )
 
     topo = cv._analyze_span_topology(doc, start_row, end_row)
     span_txt = cv._span_text(doc, start_row, end_row)

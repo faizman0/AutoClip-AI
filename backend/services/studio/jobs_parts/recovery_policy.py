@@ -449,6 +449,11 @@ def _build_visual_local_quick_cut_drafts(project_id: str, video, prefs, plan: di
             pass
     span = win_end - win_start
     seg_len = min(45.0, max(15.0, span / 3.0))
+    from backend.pipeline.quality import explicit_target_duration_from_plan, target_duration_cap
+
+    _target = explicit_target_duration_from_plan(plan)
+    if _target:
+        seg_len = min(seg_len, target_duration_cap(_target))
     count = 1 if span < 28.0 else min(3, max(2, int(span // seg_len)))
     step = span / count
     base_title = str((plan.get('overrides') or {}).get('title') or Path(video).stem or '精彩片段').strip()[:24]
@@ -495,7 +500,16 @@ def _salvage_srt_local_quick_cut_drafts(
 
             rows = _filter_srt_rows_to_window(TextProcessor.parse_srt(srt_candidate), window)
             if rows:
-                fallback_clips = local_fallback_slicer.slice_locally(rows, video_path=Path(video))
+                from backend.pipeline.quality import explicit_target_duration_from_plan
+
+                target = explicit_target_duration_from_plan(plan)
+                profile = None
+                if target:
+                    from backend.pipeline.quality import profile_for_target, profile_from_srt
+
+                    profile = profile_for_target(profile_from_srt(rows).total_sec, target)
+                fallback_clips = local_fallback_slicer.slice_locally(
+                    rows, video_path=Path(video), profile=profile)
                 if fallback_clips:
                     drafts = _j._drafts_from_content_clips(
                         project_id,
@@ -505,6 +519,7 @@ def _salvage_srt_local_quick_cut_drafts(
                         window=window,
                         origin='auto-content',
                         include_score=True,
+                        **({'target_duration_sec': target} if target else {}),
                     )
         except Exception as fb_exc:  # noqa: BLE001
             if _is_control_flow_stop(fb_exc):

@@ -132,6 +132,11 @@ def _make_aligned(
         aligned_end_row=end_row,
         start_sec=doc.rows[start_row].start,
         end_sec=doc.rows[end_row].end,
+        # _make_aligned bypasses quote_aligner; model a successfully aligned
+        # candidate so quote grounding does not reject it for missing fields.
+        start_quote_coverage=1.0,
+        end_quote_coverage=1.0,
+        payoff_covered=True,
         needs_answer_shift=needs_answer_shift,
     )
 
@@ -519,6 +524,9 @@ def test_engine_find_editorial_clips_serialization_and_artifacts(
             aligned_end_row=2,
             start_sec=doc.rows[0].start,
             end_sec=doc.rows[2].end,
+            start_quote_coverage=1.0,
+            end_quote_coverage=1.0,
+            payoff_covered=True,
         )
         return [aligned], {"windows": 1, "raw_candidates": 1, "llm_calls": 1}
 
@@ -626,3 +634,91 @@ def test_malformed_closure_verifier_shard_is_a_cache_miss(tmp_path, monkeypatch)
     assert calls == [1]
     assert batches_run == 1
     assert updated == [verdict]
+
+
+# ---------------------------------------------------------------------------
+# Quote grounding: non-empty quotes must locate inside the aligned range
+# (27 Dec 2026: thesis/quotes from 2:17 passed verification on a 5:03-6:16 clip)
+# ---------------------------------------------------------------------------
+
+def _quote_doc() -> DiscourseDocument:
+    # Disjoint pseudo-words per row so fuzzy quote matching cannot confuse
+    # one segment's quote with another segment's text.
+    syllables = ["ba", "cor", "del", "fi", "gor", "ha", "jin", "kel", "lo", "mun",
+                 "nor", "pa", "quil", "ren", "sol", "tu", "vor", "wen", "ya", "zor"]
+    vocab = [f"{a}{b}{c}" for a in syllables for b in syllables for c in ("a", "e", "i")]
+    rows_spec = [
+        (i * 5.0, i * 5.0 + 5.0,
+         " ".join(vocab[i * 6:(i + 1) * 6]) + ".",
+         0, "S1", "ANS")
+        for i in range(30)
+    ]
+    return _make_doc(rows_spec, [(0, 0, 29, "S1", "substantive_speech_turn", None)])
+
+
+def _quote_candidate(doc, start_row, end_row, *, start_quote, end_quote, payoff_quote):
+    from backend.pipeline.editorial_v2.quote_aligner import align_candidate
+
+    cand = NarrativeCandidate(
+        start_row=start_row,
+        end_row=end_row,
+        start_quote=start_quote,
+        end_quote=end_quote,
+        arc_type="standalone_thesis",
+        thesis="Core thesis",
+        payoff_quote=payoff_quote,
+        standalone_score=0.9,
+        has_substantive_answer=True,
+        title="Quote Clip",
+        reason="Core thesis",
+    )
+    return align_candidate(doc, cand)
+
+
+def test_quote_mismatch_candidate_is_rejected_and_not_resurrected():
+    doc = _quote_doc()
+    # Timestamps claim rows 2-5; every quote comes from rows 25-27.
+    aligned = _quote_candidate(
+        doc, 2, 5,
+        start_quote=doc.rows[25].text,
+        end_quote=doc.rows[27].text,
+        payoff_quote=doc.rows[26].text,
+    )
+    assert "start_quote_unmatched" in aligned.alignment_ops
+    assert "end_quote_unmatched" in aligned.alignment_ops
+    assert "payoff_quote_unmatched" in aligned.alignment_ops
+    assert aligned.payoff_covered is False
+
+    def _llm_must_not_run(prompt, meta):  # deterministic reject never reaches LLM
+        raise AssertionError("LLM verifier must not see quote-rejected candidates")
+
+    clips, report = verify_and_close_candidates(
+        doc, [aligned], call=_llm_must_not_run, max_clips=5, threshold=0.7)
+    assert clips == []  # soft-threshold fallback must not resurrect it either
+    assert report["rejected_quote_not_in_range"] == 1
+    assert report["soft_threshold_fallback_used"] is False
+
+
+def test_matching_quote_candidate_is_kept():
+    doc = _quote_doc()
+    aligned = _quote_candidate(
+        doc, 2, 5,
+        start_quote=doc.rows[2].text,
+        end_quote=doc.rows[5].text,
+        payoff_quote=doc.rows[4].text,
+    )
+    assert aligned.payoff_covered is True
+    clips, report = verify_and_close_candidates(
+        doc, [aligned], call=None, max_clips=5, threshold=0.7)
+    assert len(clips) == 1
+    assert report["rejected_quote_not_in_range"] == 0
+
+
+def test_empty_quote_candidate_is_not_rejected_for_missing_quotes():
+    doc = _quote_doc()
+    aligned = _quote_candidate(doc, 2, 5, start_quote="", end_quote="", payoff_quote="")
+    assert aligned.alignment_ops == ()
+    clips, report = verify_and_close_candidates(
+        doc, [aligned], call=None, max_clips=5, threshold=0.7)
+    assert len(clips) == 1
+    assert report["rejected_quote_not_in_range"] == 0
