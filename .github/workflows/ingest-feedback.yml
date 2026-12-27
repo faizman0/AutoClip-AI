@@ -5,9 +5,8 @@
 # 不在 pull request 上跑，避免预览把测试句子写进仓库。
 name: Ingest app feedback
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:

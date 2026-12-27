@@ -5,10 +5,8 @@ name: Publish autoclip-mcp to PyPI
 # - workflow_dispatch   -> choose testpypi or pypi
 # Only the publish jobs get id-token: write; the build job does not.
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  push:
-    tags:
-      - 'mcp-v*'
   workflow_dispatch:
     inputs:
       target:

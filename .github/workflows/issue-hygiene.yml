@@ -4,11 +4,8 @@
 # 3. 其他 issue 60 天无活动 → 标 stale，再 14 天关闭。feature / pinned 永不自动关。
 name: Issue hygiene
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  issues:
-    types: [opened]
-  schedule:
-    - cron: "0 2 * * *"   # 每天 10:00 北京时间
   workflow_dispatch:
 
 permissions:

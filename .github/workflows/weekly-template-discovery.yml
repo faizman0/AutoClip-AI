@@ -1,9 +1,7 @@
 name: Weekly Viral Template Discovery
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  schedule:
-    # Every Monday at 01:00 UTC (09:00 UTC+8)
-    - cron: '0 1 * * 1'
   workflow_dispatch:
     inputs:
       tracks:

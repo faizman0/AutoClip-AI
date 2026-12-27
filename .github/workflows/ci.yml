@@ -1,12 +1,9 @@
 name: CI
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
   workflow_call:
-  pull_request:
-  push:
-    branches:
-      - main
-      - master
+  workflow_dispatch:
 
 permissions:
   contents: read

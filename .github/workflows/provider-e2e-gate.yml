@@ -7,6 +7,7 @@ name: Provider E2E Gate
 # empty / unparsable live report, or fewer results than planned must turn it RED.
 # Do not use this gate for release acceptance until that fail-closed path is verified.
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
   workflow_call:
     inputs:
@@ -33,18 +34,6 @@ on:
         description: "nightly | prerelease | verify | api88 (empty = infer)"
         type: string
         default: ""
-  schedule:
-    - cron: "17 18 * * *"
-  pull_request:
-  # No branch filter: same-repo feature-branch pushes that touch the gate
-  # must actually run mock on Actions (release still goes through workflow_call).
-  push:
-    paths:
-      - ".github/workflows/provider-e2e-gate.yml"
-      - ".github/workflows/desktop-build.yml"
-      - "scripts/provider_e2e/**"
-      - "scripts/tests/test_provider_e2e.py"
-      - "docs/PROVIDER_E2E_GATE.md"
 
 permissions:
   contents: read

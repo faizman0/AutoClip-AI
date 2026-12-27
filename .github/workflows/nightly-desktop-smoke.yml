@@ -1,8 +1,7 @@
 name: Nightly Desktop Smoke
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  schedule:
-    - cron: "0 18 * * *"
   workflow_dispatch:
 
 jobs:

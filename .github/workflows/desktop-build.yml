@@ -20,6 +20,7 @@ name: Desktop Build
 #   - workflow_dispatch: build on demand (pick platforms)
 #   - push tags v*:      build + attach the artifacts to a GitHub Release
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
   workflow_dispatch:
     inputs:
@@ -39,13 +40,7 @@ on:
           - test-signing
           - release-signing
           - unsigned
-  push:
-    tags:
-      - 'v*'
 
-# Needed by softprops/action-gh-release to create the Release and upload the
-# artifacts. Without this the default GITHUB_TOKEN is read-only and the release
-# step fails with "Resource not accessible by integration" (403).
 permissions:
   contents: write
   actions: read

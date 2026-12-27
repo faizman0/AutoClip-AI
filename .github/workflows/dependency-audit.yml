@@ -1,17 +1,8 @@
 name: Dependency Security Audit
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  schedule:
-    # Weekly Monday 02:00 UTC
-    - cron: '0 2 * * 1'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'requirements.txt'
-      - 'pyproject.toml'
-      - 'frontend/package.json'
-      - 'frontend/package-lock.json'
-      - '.github/workflows/dependency-audit.yml'
 
 permissions:
   contents: read

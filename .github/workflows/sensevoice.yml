@@ -1,16 +1,9 @@
 name: Local SenseVoice acceptance
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
   workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'backend/services/sensevoice*.py'
-      - 'backend/tests/test_sensevoice.py'
-      - 'scripts/verify_sensevoice.py'
-      - '.github/workflows/sensevoice.yml'
-      - '.github/actions/setup-ffmpeg-win/**'
-      - 'scripts/ffmpeg-win64.env'
-      - 'scripts/lib/ffmpeg_pin.ps1'
+
 permissions:
   contents: read
 jobs:

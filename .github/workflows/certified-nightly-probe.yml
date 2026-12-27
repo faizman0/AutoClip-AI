@@ -1,8 +1,7 @@
 name: Certified Setup Nightly Probe
 
+# Automatic triggers disabled in this fork (faiz, 2026-12-27): manual workflow_dispatch / workflow_call only.
 on:
-  schedule:
-    - cron: "30 19 * * *"
   workflow_dispatch:
     inputs:
       providers:
